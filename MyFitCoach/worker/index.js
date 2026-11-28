@@ -107,9 +107,14 @@ class GoogleHealthError extends Error {
 
 async function googleJson(url, options, stage) {
   for (let attempt = 0; attempt < 2; attempt++) {
-    const response = await fetch(url, {
-      ...options, redirect: "error", signal: AbortSignal.timeout(6000),
-    });
+    let response;
+    try {
+      response = await fetch(url, {
+        ...options, redirect: "error", signal: AbortSignal.timeout(6000),
+      });
+    } catch {
+      throw new GoogleHealthError(0, stage);
+    }
     if (response.ok) return response.json();
     const retryAfter = response.headers.get("Retry-After");
     const delay = retryAfter === null ? 300 : Number(retryAfter) * 1000;
@@ -158,7 +163,7 @@ async function dailyMetric(token, metric, dates) {
           headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json" },
           body: JSON.stringify(request),
         },
-        "rollup",
+        metric.type,
       );
       for (const point of response.rollupDataPoints ?? []) {
         const date = point.civilStartTime?.date;
@@ -229,9 +234,12 @@ async function syncDailyActivity(request, env, origin, caller) {
   const now = new Date();
   const { end, today } = activityRange({}, now);
   const dates = { start: end - 30 * dayMs, end, today, days: 31 };
+  let stage = "token";
   try {
     const token = await accessToken(env);
+    stage = "rollup";
     const values = await Promise.all(activityMetrics.map((metric) => dailyMetric(token, metric, dates)));
+    stage = "datastore";
     const statement = env.DB.prepare(`
       INSERT INTO daily_activity
         (owner_id, day, steps, distance_km, total_calories_kcal, synced_at)
@@ -251,17 +259,20 @@ async function syncDailyActivity(request, env, origin, caller) {
     await env.DB.batch(statements);
     return privateJson({ status: "synced", through: dates.today, synced_at: now.toISOString(), days: dates.days });
   } catch (error) {
-    if (error instanceof GoogleHealthError &&
-        (error.status === 401 || (error.stage === "token" && error.status === 400))) {
-      return privateJson({ code: "GOOGLE_REAUTH_REQUIRED" }, 502);
+    if (error instanceof GoogleHealthError) {
+      const details = { stage: error.stage, upstream_status: error.status || null };
+      if (error.status === 401 || (error.stage === "token" && error.status === 400)) {
+        return privateJson({ code: "GOOGLE_REAUTH_REQUIRED", ...details }, 502);
+      }
+      if (error.status === 403) {
+        return privateJson({ code: "GOOGLE_HEALTH_ACCESS_DENIED", ...details }, 502);
+      }
+      if (error.status === 429) {
+        return privateJson({ code: "GOOGLE_RATE_LIMITED", ...details }, 503);
+      }
+      return privateJson({ code: error.status ? "GOOGLE_REQUEST_FAILED" : "GOOGLE_UNREACHABLE", ...details }, 502);
     }
-    if (error instanceof GoogleHealthError && error.status === 403) {
-      return privateJson({ code: "GOOGLE_HEALTH_ACCESS_DENIED" }, 502);
-    }
-    if (error instanceof GoogleHealthError && error.status === 429) {
-      return privateJson({ code: "GOOGLE_RATE_LIMITED" }, 503);
-    }
-    return privateJson({ code: "SYNC_FAILED" }, 502);
+    return privateJson({ code: "SYNC_FAILED", stage }, 502);
   }
 }
 
