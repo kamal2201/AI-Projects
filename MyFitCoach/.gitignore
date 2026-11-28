@@ -1,0 +1,10 @@
+dist/
+site.tar.gz
+
+# Private deployment settings and local credentials
+.openai/hosting.json
+.env.*
+!.env.example
+client_secret*.json
+credentials*.json
+token*.json
