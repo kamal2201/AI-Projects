@@ -4,7 +4,8 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import worker from "./index.js";
 import { localDate, retentionStart } from "./retention.mjs";
-import { collectMetric, metricSpecs } from "./fitness-metrics.mjs";
+import { collectMetric, compactMetric, metricSpecs } from "./fitness-metrics.mjs";
+import { findServingUnit } from "./meal-logging.mjs";
 
 function call(method, params, authenticated = false, env) {
   const headers = { "Content-Type": "application/json" };
@@ -240,6 +241,72 @@ function sampleMeal() {
   };
 }
 
+async function callTool(name, args, env) {
+  const response = await call("tools/call", { name, arguments: args }, true, env);
+  return (await response.json()).result.structuredContent;
+}
+
+test("rejects invalid meal input and distinguishes revoked access, missing scope, and catalog failure", async (t) => {
+  const env = { ...liveEnv, DB: sqliteD1(t), MYFITCOACH_NUTRITION_WRITES: "true" };
+  const meal = sampleMeal();
+  let mode = "revoked";
+  const fetch = t.mock.method(globalThis, "fetch", async (url) => {
+    if (url.includes("oauth2.googleapis.com")) {
+      if (mode === "revoked") return Response.json({ error: "invalid_grant" }, { status: 400 });
+      const prefix = "https://www.googleapis.com/auth/googlehealth.";
+      return Response.json({ access_token: "fixture-access", scope: mode === "read-only"
+        ? `${prefix}nutrition.readonly` : `${prefix}nutrition.readonly ${prefix}nutrition.writeonly` });
+    }
+    assert.match(url, /food-measurement-unit/);
+    return new Response(null, { status: 403 });
+  });
+  for (const changes of [{ calories_kcal: -1 }, { meal_type: "invalid" }, { consumed_at: "2020-01-01T12:00:00Z" }]) {
+    assert.equal((await callTool("prepare_meal_log", { ...meal, ...changes }, env)).code, "INVALID_MEAL");
+  }
+  const { draft_id } = await callTool("prepare_meal_log", meal, env);
+  for (const [failure, code] of [["revoked", "GOOGLE_REAUTH_REQUIRED"], ["read-only", "NUTRITION_WRITE_SCOPE_REQUIRED"],
+    ["catalog-denied", "MEAL_SERVING_LOOKUP_FAILED"]]) {
+    mode = failure;
+    assert.equal((await callTool("confirm_meal_log", { draft_id, confirmed: true }, env)).code, code);
+    assert.equal((await callTool("prepare_meal_log", meal, env)).status, "draft");
+  }
+  assert.equal(fetch.mock.callCount(), 4);
+});
+
+test("concurrent meal confirmations produce one Google write", async (t) => {
+  const env = { ...liveEnv, DB: sqliteD1(t), MYFITCOACH_NUTRITION_WRITES: "true" };
+  const { draft_id } = await callTool("prepare_meal_log", sampleMeal(), env);
+  const { promise: writing, resolve: started } = Promise.withResolvers();
+  const { promise: response, resolve: finish } = Promise.withResolvers();
+  let writes = 0;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url.includes("oauth2.googleapis.com")) return Response.json({ access_token: "fixture-access",
+      scope: "https://www.googleapis.com/auth/googlehealth.nutrition.writeonly" });
+    assert.equal(options.method, "POST");
+    writes += 1;
+    started();
+    return response;
+  });
+  const confirm = (retry_rejected = false) => callTool("confirm_meal_log", { draft_id, confirmed: true, retry_rejected }, env);
+  const first = confirm();
+  await writing;
+  assert.equal((await confirm(true)).code, "MEAL_WRITE_IN_PROGRESS");
+  finish(Response.json({ done: true, response: { name: "users/me/dataTypes/nutrition-log/dataPoints/601" } }));
+  assert.equal((await first).google_health_record_id, "601");
+  assert.equal((await confirm()).google_health_record_id, "601");
+  assert.equal(writes, 1);
+});
+
+test("serving lookup handles pagination, prefers serving to portion, and handles an empty catalog", async () => {
+  const resource = (id) => `users/me/dataTypes/food-measurement-unit/dataPoints/${id}`;
+  const point = (id, displayName) => ({ name: resource(id), foodMeasurementUnit: { displayName } });
+  const lookup = (result) => findServingUnit("fixture", (url) => result(new URL(url).searchParams.get("pageToken")));
+  assert.equal(await lookup((page) => page === "next" ? { dataPoints: [point(2, " Serving ")] }
+    : { dataPoints: [point(1, "Portion")], nextPageToken: "next" }), resource(2));
+  assert.equal(await lookup(() => ({ dataPoints: [point(1, "Portion")] })), resource(1));
+  assert.equal(await lookup(() => ({ dataPoints: [point(3, "Milliliter")] })), null);
+});
+
 test("prepares and confirms a photo-estimated meal through MCP with a single Google write", async (t) => {
   const env = { ...liveEnv, DB: sqliteD1(t), MYFITCOACH_NUTRITION_WRITES: "true" };
   const params = { name: "prepare_meal_log", arguments: sampleMeal() };
@@ -420,6 +487,68 @@ test("falls back to the supported oxygen sample list without duplicating timesta
   assert.equal(result.state, "synced");
   assert.equal(result.rows[0].payload.length, 1);
   assert.doesNotMatch(queries[1], /:reconcile/);
+});
+
+test("sync and availability cover each Fitbit Air type and distinguish missing from upstream failure", async (t) => {
+  const expected = `active-minutes active-zone-minutes daily-heart-rate-variability daily-oxygen-saturation
+    daily-respiratory-rate daily-resting-heart-rate daily-sleep-temperature-derivations daily-vo2-max distance
+    exercise floors heart-rate heart-rate-variability irregular-rhythm-notification oxygen-saturation
+    respiratory-rate-sleep-summary run-vo2-max sedentary-period sleep steps swim-lengths-data total-calories vo2-max`
+    .split(/\s+/).sort();
+  const today = localDate(new Date());
+  const env = { ...liveEnv, DB: sqliteD1(t) };
+  const attempted = new Set();
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (url.includes("oauth2.googleapis.com")) {
+      const scopes = [...new Set(Object.values(metricSpecs).map(({ scope }) => scope))];
+      return Response.json({ access_token: "fixture-access", scope: scopes
+        .map((scope) => `https://www.googleapis.com/auth/googlehealth.${scope}`).join(" ") });
+    }
+    const type = new URL(url).pathname.split("/")[5] ?? "paired-devices";
+    attempted.add(type);
+    if (type === "oxygen-saturation") return new Response(null, { status: 501 });
+    if (type === "irregular-rhythm-notification") return new Response(null, { status: 403 });
+    return Response.json({});
+  });
+  const result = await (await sync(env)).json();
+  assert.equal(result.status, "synced");
+  assert.equal(result.metric_errors["oxygen-saturation"], 501);
+  assert.equal(result.metric_errors["irregular-rhythm-notification"], 403);
+  const { fitbit_air_types, metrics } = await callTool("get_data_availability", { start_date: today, end_date: today }, env);
+  assert.deepEqual([...fitbit_air_types].sort(), expected);
+  assert.ok(expected.every((type) => attempted.has(type) && Object.hasOwn(metrics, type)));
+  assert.equal(metrics["oxygen-saturation"].status, "sync_failed");
+  assert.equal(metrics["irregular-rhythm-notification"].status, "permission_required");
+  assert.equal(metrics.steps.status, "missing");
+  assert.equal(metrics.steps.latest_record_date, null);
+});
+
+test("compact interval measurements preserve zero and report units without substituting for absent samples", () => {
+  assert.deepEqual(compactMetric("oxygen-saturation", [{ percentage: null }, { percentage: "96" }, { percentage: 98 }]),
+    [{ samples: 2, minimum: 96, maximum: 98, mean: 97, unit: "%" }]);
+  assert.deepEqual(compactMetric("heart-rate-variability", [{ rootMeanSquareOfSuccessiveDifferencesMilliseconds: 0 }]),
+    [{ samples: 1, minimum: 0, maximum: 0, mean: 0, unit: "ms" }]);
+  assert.deepEqual(compactMetric("oxygen-saturation", [{ percentage: null }]), []);
+});
+
+test("a failed metric refresh preserves the last successful reading and its original timestamp", async (t) => {
+  const today = localDate(new Date());
+  const previousSync = new Date(Date.now() - 3_600_000).toISOString();
+  const env = { ...liveEnv, DB: sqliteD1(t) };
+  env.DB.prepare(`INSERT INTO daily_health_metrics (owner_id, metric, day, state, payload, synced_at)
+    VALUES ('test-owner', 'daily-resting-heart-rate', ?, 'synced', '[{"beatsPerMinute":62}]', ?)`)
+    .bind(today, previousSync).run();
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (url.includes("oauth2.googleapis.com")) return Response.json({ access_token: "fixture-access",
+      scope: "https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly" });
+    if (url.includes("/daily-resting-heart-rate/")) return new Response(null, { status: 501 });
+    return Response.json({});
+  });
+  const refreshed = await (await sync(env)).json();
+  assert.equal(refreshed.metrics["daily-resting-heart-rate"], "sync_failed");
+  const { metrics } = await callTool("get_resting_heart_rate", { start_date: today, end_date: today }, env);
+  assert.deepEqual(metrics["daily-resting-heart-rate"].days, [{ date: today, synced_at: previousSync,
+    status: "recorded", records: [{ beatsPerMinute: 62 }] }]);
 });
 
 test("shares a three-day sync between the owner tool and private service with a concurrency lease", async (t) => {
