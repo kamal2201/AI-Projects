@@ -218,6 +218,10 @@ function readRequest(type, spec, start, end, pageToken) {
 
   if (spec.mode === "reconcile") url.pathname += ":reconcile";
   if (pageToken) url.searchParams.set("pageToken", pageToken);
+  if (type === "oxygen-saturation") {
+    url.searchParams.set("pageSize", "512");
+    url.searchParams.set("dataSourceFamily", "users/me/dataSourceFamilies/google-wearables");
+  }
   if (spec.time) {
     const field = {
       daily: "date", sample: "sample_time.physical_time",
@@ -251,14 +255,29 @@ export async function collectMetric(type, spec, grant, dates, googleJson) {
       } else {
         let pageToken;
         const seen = new Set();
+        const sampleTimes = new Set();
+        let query = spec;
         do {
-          const [url, options] = readRequest(type, spec, start, end, pageToken);
-          const response = await googleJson(url, { ...options, headers }, type);
+          let response;
+          try {
+            const [url, options] = readRequest(type, query, start, end, pageToken);
+            response = await googleJson(url, { ...options, headers }, type);
+          } catch (error) {
+            if (type !== "oxygen-saturation" || pageToken || query.mode !== "reconcile" ||
+                ![400, 404, 500, 501, 502].includes(error.status)) throw error;
+            query = { ...spec, mode: "list" };
+            const [url, options] = readRequest(type, query, start, end, pageToken);
+            response = await googleJson(url, { ...options, headers }, type);
+          }
           for (const point of response.rollupDataPoints ?? response.dataPoints ?? []) {
             if (point[spec.key] == null) continue;
             const day = dataPointDay(spec, point);
             if (day == null || day < isoDay(start) || day > isoDay(end)) continue;
             const data = spec.transform(point[spec.key]);
+            if (type === "oxygen-saturation" && query.mode === "list") {
+              if (sampleTimes.has(data.measured_at)) continue;
+              sampleTimes.add(data.measured_at);
+            }
             if (!byDay.has(day)) byDay.set(day, []);
             byDay.get(day).push(data);
           }
@@ -269,7 +288,8 @@ export async function collectMetric(type, spec, grant, dates, googleJson) {
       }
     } catch (error) {
       const state = [401, 403].includes(error.status) ? "permission_required" : "sync_failed";
-      return { type, start: isoDay(start), end: isoDay(end), state, rows: [] };
+      return { type, start: isoDay(start), end: isoDay(end), state, rows: [],
+        upstream_status: Number.isInteger(error.status) && error.status > 0 ? error.status : null };
     }
   }
 

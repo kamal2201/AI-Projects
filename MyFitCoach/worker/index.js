@@ -391,6 +391,7 @@ async function readHealthTool(id, name, args, env) {
 async function syncOtherMetrics(env, grant, dates, syncedAt) {
   const entries = Object.entries(metricSpecs);
   const states = {};
+  const errors = {};
   const insert = env.DB.prepare(`
     INSERT INTO daily_health_metrics (owner_id, metric, day, state, payload, synced_at)
     SELECT ?, ?, json_extract(value, '$.day'), ?, json_extract(value, '$.payload'), ?
@@ -406,12 +407,13 @@ async function syncOtherMetrics(env, grant, dates, syncedAt) {
     const writes = [];
     for (const metric of collected) {
       states[metric.type] = metric.state;
+      if (Object.hasOwn(metric, "upstream_status")) errors[metric.type] = metric.upstream_status;
       const rows = metric.rows.length ? metric.rows : [{ day: dates.today, payload: [] }];
       writes.push(insert.bind(env.MYFITCOACH_OWNER_USER_ID, metric.type, metric.state, syncedAt, JSON.stringify(rows)));
     }
     await env.DB.batch(writes);
   }
-  return states;
+  return { states, errors };
 }
 
 function privateJson(data, status = 200) {
@@ -452,10 +454,10 @@ async function syncDailyActivity(request, env, origin, caller) {
       return { day, steps, distance, calories };
     });
     await env.DB.batch([statement.bind(env.MYFITCOACH_OWNER_USER_ID, now.toISOString(), JSON.stringify(rows))]);
-    const metrics = await syncOtherMetrics(env, grant, dates, now.toISOString());
+    const { states: metrics, errors: metric_errors } = await syncOtherMetrics(env, grant, dates, now.toISOString());
     const retention = await pruneExpired(env.DB, caller, now);
     return privateJson({ status: "synced", through: dates.today, synced_at: now.toISOString(), days: dates.days,
-      metrics, retention });
+      metrics, metric_errors, retention });
   } catch (error) {
     if (error instanceof GoogleHealthError) {
       const details = { stage: error.stage, upstream_status: error.status || null };

@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import worker from "./index.js";
 import { localDate, retentionStart } from "./retention.mjs";
+import { collectMetric, metricSpecs } from "./fitness-metrics.mjs";
 
 function call(method, params, authenticated = false, env) {
   const headers = { "Content-Type": "application/json" };
@@ -309,4 +310,19 @@ test("prunes days older than 90 Kolkata calendar dates for the Site owner", asyn
   }
   const rerun = await cleanup({ "x-myfitcoach-maintenance": "retention" });
   assert.deepEqual((await rerun.json()).deleted, { activity_days: 0, metric_days: 0, meal_drafts: 0 });
+});
+
+test("falls back to the supported oxygen sample list without duplicating timestamps", async () => {
+  const dates = { end: Date.parse("2026-11-28"), today: "2026-11-28" };
+  const grant = { token: "fixture-access", scopes: new Set(["health_metrics_and_measurements.readonly"]) };
+  const oxygenSaturation = { percentage: 97, sampleTime: { physicalTime: "2026-11-28T01:00:00Z" } };
+  const queries = [];
+  const result = await collectMetric("oxygen-saturation", metricSpecs["oxygen-saturation"], grant, dates, async (url) => {
+    queries.push(url);
+    if (url.includes(":reconcile")) throw Object.assign(new Error(), { status: 500 });
+    return { dataPoints: [{ oxygenSaturation }, { oxygenSaturation }] };
+  });
+  assert.equal(result.state, "synced");
+  assert.equal(result.rows[0].payload.length, 1);
+  assert.doesNotMatch(queries[1], /:reconcile/);
 });
