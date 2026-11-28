@@ -113,6 +113,7 @@ test("syncs Fitbit into D1 and reads the saved data without reaching Google", as
   const point = { civilStartTime: { date: { year, month, day } } };
   let syncedSteps = "0";
   const fetch = t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(options.redirect, "manual");
     if (url === "https://oauth2.googleapis.com/token") {
       assert.equal(options.body.get("grant_type"), "refresh_token");
       return Response.json({ access_token: "fixture-access-token" });
@@ -167,6 +168,18 @@ test("reports revoked authorization without including Google's error body", asyn
   const body = await response.text();
   assert.equal(JSON.parse(body).code, "GOOGLE_REAUTH_REQUIRED");
   assert.doesNotMatch(body, /should-never-be-returned/);
+});
+
+test("rejects a redirect without forwarding the OAuth request", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async (_url, options) => {
+    assert.equal(options.redirect, "manual");
+    return new Response(null, { status: 302, headers: { Location: "https://elsewhere.test/" } });
+  });
+  const response = await sync(liveEnv);
+  assert.deepEqual(await response.json(), {
+    code: "GOOGLE_REQUEST_FAILED", stage: "token", upstream_status: 302,
+  });
+  assert.equal(fetch.mock.callCount(), 1);
 });
 
 test("splits a 31-day range at Google's 14-day limit and retries a throttled request", async (t) => {

@@ -110,7 +110,8 @@ async function googleJson(url, options, stage) {
     let response;
     try {
       response = await fetch(url, {
-        ...options, redirect: "error", signal: AbortSignal.timeout(6000),
+        // Workers supports manual redirects. The non-OK handling below rejects them.
+        ...options, redirect: "manual", signal: AbortSignal.timeout(6000),
       });
     } catch {
       throw new GoogleHealthError(0, stage);
