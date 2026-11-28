@@ -240,17 +240,18 @@ test("splits a 31-day range at Google's 14-day limit and retries a throttled req
   assert.equal(result.days, 31);
 });
 
-test("prepares a photo-estimated meal and writes it once only after owner review", async (t) => {
-  const env = { ...liveEnv, DB: sqliteD1(t), MYFITCOACH_NUTRITION_WRITES: "true" };
-  const params = {
-    name: "prepare_meal_log",
-    arguments: {
-      food_and_portion: "Dal and rice <one plate>",
-      consumed_at: `${localDate(new Date(Date.now() - 86_400_000))}T12:15:00+05:30`,
-      meal_type: "LUNCH", estimated: true, calories_kcal: 460, protein_g: 18,
-      carbohydrate_g: 70, fat_g: 10,
-    },
+function sampleMeal() {
+  return {
+    food_and_portion: "Dal and rice <one plate>",
+    consumed_at: `${localDate(new Date(Date.now() - 86_400_000))}T12:15:00+05:30`,
+    meal_type: "LUNCH", estimated: true, calories_kcal: 460, protein_g: 18,
+    carbohydrate_g: 70, fat_g: 10,
   };
+}
+
+test("prepares and confirms a photo-estimated meal through MCP with a single Google write", async (t) => {
+  const env = { ...liveEnv, DB: sqliteD1(t), MYFITCOACH_NUTRITION_WRITES: "true" };
+  const params = { name: "prepare_meal_log", arguments: sampleMeal() };
   const fetch = t.mock.method(globalThis, "fetch", async (url, options) => {
     if (url === "https://oauth2.googleapis.com/token") {
       return Response.json({ access_token: "fixture-access", scope: "https://www.googleapis.com/auth/googlehealth.nutrition.writeonly" });
@@ -266,19 +267,53 @@ test("prepares a photo-estimated meal and writes it once only after owner review
   const prepared = await (await call("tools/call", params, true, env)).json();
   const repeated = await (await call("tools/call", params, true, env)).json();
   const draft = prepared.result.structuredContent;
-  assert.equal(draft.review_url, repeated.result.structuredContent.review_url);
+  assert.equal(draft.draft_id, repeated.result.structuredContent.draft_id);
+  assert.equal(draft.status, "draft");
+  assert.equal(draft.meal.food_and_portion, params.arguments.food_and_portion);
+  assert.equal(Object.hasOwn(draft, "review_url"), false);
   assert.equal(fetch.mock.callCount(), 0);
-  const review = await worker.fetch(new Request(draft.review_url, {
-    headers: { "oai-authenticated-user-id": "test-owner" },
+  const tools = await (await call("tools/list", {}, false, env)).json();
+  const tool = tools.result.tools.find(({ name }) => name === "confirm_meal_log");
+  assert.equal(tool.annotations.readOnlyHint, false);
+  assert.equal(tool.annotations.openWorldHint, true);
+  const confirm = (confirmed = true, caller = true) => call("tools/call", {
+    name: "confirm_meal_log", arguments: { draft_id: draft.draft_id, confirmed },
+  }, caller, env);
+  assert.equal((await confirm(true, "other-user")).status, 403);
+  const unconfirmed = await (await confirm(false)).json();
+  assert.equal(unconfirmed.result.structuredContent.code, "MEAL_CONFIRMATION_REQUIRED");
+  const oldReview = await worker.fetch(new Request(`${origin}/admin/meals/${draft.draft_id}`, {
+    method: "POST", headers: { Origin: origin, "oai-authenticated-user-id": "test-owner" },
   }), env);
-  assert.match(await review.text(), /Dal and rice &lt;one plate&gt;/);
-  const confirm = (source = origin) => worker.fetch(new Request(draft.review_url, {
-    method: "POST", headers: { Origin: source, "oai-authenticated-user-id": "test-owner" },
-  }), env);
-  assert.equal((await confirm("https://other.test")).status, 403);
+  assert.equal(oldReview.status, 404);
   assert.equal(fetch.mock.callCount(), 0);
-  assert.deepEqual(await (await confirm()).json(), { status: "saved" });
-  assert.equal((await confirm()).status, 409);
+  const saved = await (await confirm()).json();
+  assert.deepEqual(saved.result.structuredContent, {
+    status: "saved", draft_id: draft.draft_id, google_health_record_id: "321",
+  });
+  const again = await (await confirm()).json();
+  assert.deepEqual(again.result.structuredContent, saved.result.structuredContent);
+  assert.equal(fetch.mock.callCount(), 2);
+});
+
+test("locks an uncertain meal write and avoids retrying it", async (t) => {
+  const env = { ...liveEnv, DB: sqliteD1(t), MYFITCOACH_NUTRITION_WRITES: "true" };
+  const prepared = await (await call("tools/call", {
+    name: "prepare_meal_log", arguments: sampleMeal(),
+  }, true, env)).json();
+  const params = { name: "confirm_meal_log",
+    arguments: { draft_id: prepared.result.structuredContent.draft_id, confirmed: true } };
+  const fetch = t.mock.method(globalThis, "fetch", async (url) => {
+    if (url.includes("oauth2.googleapis.com")) {
+      return Response.json({ access_token: "fixture-access",
+        scope: "https://www.googleapis.com/auth/googlehealth.nutrition.writeonly" });
+    }
+    return new Response(null, { status: 503 });
+  });
+  for (let count = 0; count < 2; count++) {
+    const result = await (await call("tools/call", params, true, env)).json();
+    assert.equal(result.result.structuredContent.code, "MEAL_STATUS_UNCERTAIN");
+  }
   assert.equal(fetch.mock.callCount(), 2);
 });
 

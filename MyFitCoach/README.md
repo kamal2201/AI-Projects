@@ -12,9 +12,9 @@ Try asking:
 - “Did Fitbit record badminton yesterday? Show the session length and available heart-rate details.”
 - “Compare my sleep, HRV, and resting heart rate over the last seven days.”
 - “Sync my Fitbit data now, then tell me which readings are available today.”
-- “Estimate this meal from my photo and prepare a Google Health log for me to review.”
+- “Estimate this meal from my photo and show me the Google Health entry before saving.”
 
-For meals, ChatGPT proposes a description, portion, meal time, calories, and macros. Review the estimate on the private Site and choose **Add to Google Health** to save it. The Site receives the reviewed values and the estimate label. The photo stays in ChatGPT. Google treats the result as a custom food entry whose nutrition fields cannot be edited after creation. [Google Health nutrition guide](https://developers.google.com/health/data-types/nutrition)
+For meals, ChatGPT shows the proposed food, portion, meal time, calories, and macros. Confirm the draft in that chat to save it to Google Health. ChatGPT may also show an in-chat action approval. The Site receives the approved values and the estimate label. The photo stays in ChatGPT. Treat custom food entries as final after confirmation. Google does not support editing their nutrition fields. [Google Health nutrition guide](https://developers.google.com/health/data-types/nutrition) · [ChatGPT app approvals](https://help.openai.com/en/articles/20001495-managing-app-permissions-in-chatgpt)
 
 ## How the data flows
 
@@ -54,7 +54,8 @@ Read tools use inclusive `start_date` and `end_date` values in `YYYY-MM-DD` form
 | `get_irregular_rhythm_notifications` | Notifications recorded by Google Health, subject to the dedicated permission |
 | `get_nutrition` | Saved food and hydration entries |
 | `sync_fitness_data` | Refresh the latest three days in the private datastore |
-| `prepare_meal_log` | Create a private meal draft and return its review link |
+| `prepare_meal_log` | Create a private meal draft for review in chat |
+| `confirm_meal_log` | Save the approved draft to Google Health and return the saved record ID |
 | `get_mock_fitness_snapshot` | Return a synthetic fixture for connection testing |
 
 The integration covers [Google’s 23 Fitbit Air data types](https://developers.google.com/health/data-types/device-compatibility). Data availability varies with device usage, recordings, and granted scopes. Session maximum heart rate needs a separate telemetry lookup and is currently unavailable from the workout tool. [Google Health workout fields](https://developers.google.com/health/data-types/workouts)
@@ -112,7 +113,7 @@ SSL_CERT_FILE=/etc/ssl/cert.pem python3 scripts/check_google_health.py client_se
 
 - **Freshness** — Check `synced_at` and per-metric status before drawing conclusions. If the watch has updated but ChatGPT still shows older totals, wait for the hourly sync or ask MyFitCoach to sync now.
 - **OAuth errors** — `GOOGLE_REAUTH_REQUIRED` means the Site needs a valid grant and enabled client secret. For `GOOGLE_HEALTH_ACCESS_DENIED`, check the enabled API and requested scopes. For a local certificate error on macOS, use the `SSL_CERT_FILE` command above.
-- **Meal retries** — Confirm only after checking estimated portions and macros. If a write returns `uncertain`, check Google Health before preparing another draft. The Site blocks repeated confirmation of the same draft.
+- **Meal retries** — Check estimated portions and macros before confirming in chat. If a write returns `MEAL_STATUS_UNCERTAIN`, check Google Health before preparing another draft. Repeating a successful confirmation returns the same record ID.
 - **Credentials and consent** — Keep Google credentials in encrypted Site secrets or in the ignored local OAuth file. Keep the Site owner-private and turn off ChatGPT model improvement before using live data. Review disclosures and grant only the scopes needed. Save selected summaries to Notion only when approved. [Google Health data policy](https://developers.google.com/health/policies/health-api-developer-user-data-policy) · [ChatGPT data controls](https://help.openai.com/en/articles/7730893-data-controls-in-chatgpt)
 - **Revoke access or remove data** — Pause the schedules and remove the app grant in [Google Account Connections](https://myaccount.google.com/connections). Remove the Google secrets, disable the live and nutrition flags, and republish. Use the Sites deletion controls to remove the private Site and its storage. Manage corresponding ChatGPT history and Notion summaries in those products. [Site deletion controls](https://learn.chatgpt.com/docs/sites/managing-a-site#take-down-or-delete-a-site)
 - **Hosting budget** — The Site uses one database and the default hostname. At the published rates, 64 MiB of database storage and 10,000 monthly requests would use about 36 of the 125 monthly Plus hosting credits. Sync results include `database_bytes` for monitoring. Scheduled ChatGPT tasks use a separate plan allowance. [Sites hosting rates](https://learn.chatgpt.com/docs/sites/usage-and-cost) · [Scheduled task limits](https://help.openai.com/en/articles/10291617-scheduled-tasks-in-chatgpt)

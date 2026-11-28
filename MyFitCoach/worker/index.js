@@ -2,7 +2,7 @@ import {
   collectMetric, compactMetric, extraActivityTypes, fitbitAirTypes,
   grantedScopes, healthSummaryTypes, metricSpecs, metricTools,
 } from "./fitness-metrics.mjs";
-import { claimMeal, finishMeal, googleMeal, mealTool, prepareMeal, readMeal } from "./meal-logging.mjs";
+import { claimMeal, confirmMealTool, finishMeal, googleMeal, mealTool, prepareMeal, readMeal } from "./meal-logging.mjs";
 import { localDate, pruneExpired, retentionStart } from "./retention.mjs";
 
 const protocolVersion = "2026-07-28";
@@ -241,45 +241,45 @@ function page(html) {
   });
 }
 
-function escapeHtml(value) {
-  const entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-  return String(value).replace(/[&<>"']/g, (character) => entities[character]);
+function mealSaved(id, draftId, record) {
+  return toolResult(id, { status: "saved", draft_id: draftId, google_health_record_id: record.split("/").at(-1) });
 }
 
-async function handleMeal(request, env, origin, caller, id) {
-  if (!mealWritingEnabled(env) || caller !== env.MYFITCOACH_OWNER_USER_ID) {
-    return privateJson({ code: "FORBIDDEN" }, 403);
+function mealStatus(id, draftId, draft) {
+  if (draft.state === "saved" && draft.record) return mealSaved(id, draftId, draft.record);
+  if (draft.state === "failed") return toolError(id, "MEAL_WRITE_FAILED", "Google Health rejected this meal.");
+  if (draft.state === "writing") return toolError(id, "MEAL_WRITE_IN_PROGRESS", "This meal is already being saved.");
+  return toolError(id, "MEAL_STATUS_UNCERTAIN", "Check the meal in Google Health before attempting another save.");
+}
+
+async function confirmMeal(id, env, caller, args) {
+  const draftId = args?.draft_id;
+  if (typeof draftId !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(draftId)) {
+    return toolError(id, "INVALID_MEAL_DRAFT", "Use the draft ID returned by prepare_meal_log.");
   }
-  const draft = await readMeal(env.DB, caller, id);
-  if (!draft) return privateJson({ code: "MEAL_NOT_FOUND" }, 404);
+  if (args?.confirmed !== true) {
+    return toolError(id, "MEAL_CONFIRMATION_REQUIRED", "Ask the user to confirm this meal draft in chat.");
+  }
+  const draft = await readMeal(env.DB, caller, draftId);
+  if (!draft) return toolError(id, "MEAL_NOT_FOUND", "This meal draft is unavailable.");
   if (localDate(new Date(draft.meal.consumed_at)) < retentionStart()) {
-    return privateJson({ code: "MEAL_DRAFT_EXPIRED" }, 410);
+    return toolError(id, "MEAL_DRAFT_EXPIRED", "This meal is outside the 90-day Site retention window.");
   }
-  if (request.method === "GET") {
-    const meal = draft.meal;
-    const button = draft.state === "draft"
-      ? '<form method="post"><button>Add to Google Health</button></form>' : "";
-    return page(`<h1>Review meal log</h1><p>${escapeHtml(meal.food_and_portion)}</p>
-      <p>${escapeHtml(meal.meal_type)} at ${escapeHtml(new Intl.DateTimeFormat("en-IN", {
-        timeZone, dateStyle: "medium", timeStyle: "short",
-      }).format(new Date(meal.consumed_at)))} (${timeZone})</p>
-      <p>${meal.estimated ? "Estimated from the details provided. " : ""}${meal.calories_kcal} kcal,
-      ${meal.protein_g} g protein, ${meal.carbohydrate_g} g carbohydrates, ${meal.fat_g} g fat.</p>
-      <p>Status ${escapeHtml(draft.state)}</p>${button}`);
-  }
-  if (request.method !== "POST" || request.headers.get("Origin") !== origin) {
-    return privateJson({ code: "FORBIDDEN" }, 403);
-  }
-  if (draft.state !== "draft") return privateJson({ code: "MEAL_ALREADY_PROCESSED", status: draft.state }, 409);
+  if (draft.state !== "draft") return mealStatus(id, draftId, draft);
   let grant;
   try {
     grant = await accessToken(env);
   } catch {
-    return privateJson({ code: "GOOGLE_REAUTH_REQUIRED" }, 502);
+    return toolError(id, "GOOGLE_REAUTH_REQUIRED", "Reconnect the Google Health account.");
   }
-  if (!grant.scopes.has("nutrition.writeonly")) return privateJson({ code: "NUTRITION_WRITE_SCOPE_REQUIRED" }, 403);
-  const meal = await claimMeal(env.DB, caller, id);
-  if (!meal) return privateJson({ code: "MEAL_ALREADY_PROCESSED" }, 409);
+  if (!grant.scopes.has("nutrition.writeonly")) {
+    return toolError(id, "NUTRITION_WRITE_SCOPE_REQUIRED", "Google Health needs permission to write meal logs.");
+  }
+  const meal = await claimMeal(env.DB, caller, draftId);
+  if (!meal) {
+    const current = await readMeal(env.DB, caller, draftId);
+    return mealStatus(id, draftId, current ?? { state: "uncertain" });
+  }
   let record;
   try {
     const operation = await googleJson("https://health.googleapis.com/v4/users/me/dataTypes/nutrition-log/dataPoints", {
@@ -287,14 +287,16 @@ async function handleMeal(request, env, origin, caller, id) {
       headers: { Authorization: `Bearer ${grant.token}`, "Content-Type": "application/json" },
       body: JSON.stringify(googleMeal(meal)),
     }, "nutrition-log", false);
-    if (operation.done && !operation.error) record = operation.response?.name;
+    if (operation.done && !operation.error && typeof operation.response?.name === "string") {
+      record = operation.response.name;
+    }
   } catch (error) {
     const state = error.status >= 400 && error.status < 500 ? "failed" : "uncertain";
-    await finishMeal(env.DB, caller, id, state);
-    return privateJson({ code: "MEAL_WRITE_FAILED", status: state }, 502);
+    await finishMeal(env.DB, caller, draftId, state);
+    return mealStatus(id, draftId, { state });
   }
-  await finishMeal(env.DB, caller, id, record ? "saved" : "uncertain", record);
-  return privateJson({ status: record ? "saved" : "uncertain" }, record ? 200 : 502);
+  await finishMeal(env.DB, caller, draftId, record ? "saved" : "uncertain", record);
+  return mealStatus(id, draftId, record ? { state: "saved", record } : { state: "uncertain" });
 }
 
 async function dailyActivity(id, args, env) {
@@ -526,8 +528,6 @@ export default {
   async fetch(request, env) {
     const { pathname, origin } = new URL(request.url);
     const caller = request.headers.get("oai-authenticated-user-id");
-    const mealId = pathname.match(/^\/admin\/meals\/([a-f0-9-]{36})$/)?.[1];
-    if (mealId) return handleMeal(request, env, origin, caller, mealId);
     if (pathname === "/admin/sync" && request.method === "POST") {
       return syncDailyActivity(request, env, origin, caller);
     }
@@ -577,7 +577,7 @@ export default {
       case "tools/list":
         return rpcResponse(id, { result: { tools: liveConfigured(env)
           ? [mockTool, activityTool, ...healthTools, ...(canSync(env) ? [syncTool] : []),
-            ...(mealWritingEnabled(env) ? [mealTool] : [])] : [mockTool] } });
+            ...(mealWritingEnabled(env) ? [mealTool, confirmMealTool] : [])] : [mockTool] } });
       case "tools/call":
         // The owner-private Sites gateway authenticates the caller and supplies this header.
         if (!caller) {
@@ -591,10 +591,17 @@ export default {
           return response.ok ? toolResult(id, result)
             : toolError(id, result.code, "Fitbit sync could not complete. Check the private Site.");
         }
-        if (params?.name === mealTool.name && mealWritingEnabled(env)) {
+        if ((params?.name === mealTool.name || params?.name === confirmMealTool.name) && mealWritingEnabled(env)) {
           if (caller !== env.MYFITCOACH_OWNER_USER_ID) return new Response(null, { status: 403 });
+          if (params.name === confirmMealTool.name) {
+            try {
+              return await confirmMeal(id, env, caller, params.arguments);
+            } catch {
+              return toolError(id, "MEAL_STATUS_UNCERTAIN", "Check the meal in Google Health before attempting another save.");
+            }
+          }
           try {
-            const draft = await prepareMeal(env.DB, caller, params.arguments, origin);
+            const draft = await prepareMeal(env.DB, caller, params.arguments);
             return draft ? toolResult(id, draft) : toolError(id, "INVALID_MEAL",
               "Supply a meal time with timezone, food and portion, and reviewed nutrition values.");
           } catch {

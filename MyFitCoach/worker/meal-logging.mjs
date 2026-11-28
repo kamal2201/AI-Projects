@@ -5,7 +5,7 @@ const nutrientFields = { calories_kcal: 5_000, protein_g: 500, carbohydrate_g: 1
 
 export const mealTool = {
   name: "prepare_meal_log",
-  description: "Prepare a Fitbit meal log from user-provided details or photo estimates. Tell the user the estimates and link to review; only the owner can confirm on the private Site.",
+  description: "Prepare a meal draft from user-provided details or photo estimates. Show the food, portions, meal time, calories, and macros in chat. Ask the user to confirm this exact draft in a later message before calling confirm_meal_log. Preparing a draft does not write to Google Health.",
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   inputSchema: {
     type: "object",
@@ -19,6 +19,21 @@ export const mealTool = {
       }])),
     },
     required: ["food_and_portion", "consumed_at", "meal_type", "estimated", ...Object.keys(nutrientFields)],
+    additionalProperties: false,
+  },
+};
+
+export const confirmMealTool = {
+  name: "confirm_meal_log",
+  description: "Save the exact meal draft to Google Health only after the owner explicitly confirms it in chat. Use the draft ID from prepare_meal_log. If the user requests changes, prepare a new draft and ask for confirmation of the revised values.",
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  inputSchema: {
+    type: "object",
+    properties: {
+      draft_id: { type: "string", format: "uuid" },
+      confirmed: { type: "boolean", const: true, description: "Set true only after the user approves this draft in chat." },
+    },
+    required: ["draft_id", "confirmed"],
     additionalProperties: false,
   },
 };
@@ -46,7 +61,7 @@ function normalize(input) {
   };
 }
 
-export async function prepareMeal(db, owner, input, origin) {
+export async function prepareMeal(db, owner, input) {
   const meal = normalize(input);
   if (!meal) return null;
   const payload = JSON.stringify(meal);
@@ -60,14 +75,18 @@ export async function prepareMeal(db, owner, input, origin) {
   const draft = await db.prepare(`
     SELECT id, state FROM meal_drafts WHERE owner_id = ? AND fingerprint = ?
   `).bind(owner, fingerprint).first();
-  return { status: draft.state, review_url: `${origin}/admin/meals/${draft.id}`, meal };
+  return { status: draft.state, draft_id: draft.id, meal };
 }
 
 export async function readMeal(db, owner, id) {
   const draft = await db.prepare(`
-    SELECT state, payload FROM meal_drafts WHERE owner_id = ? AND id = ?
+    SELECT state, payload, google_record_name FROM meal_drafts WHERE owner_id = ? AND id = ?
   `).bind(owner, id).first();
-  return draft && { state: draft.state, meal: JSON.parse(draft.payload) };
+  return draft && {
+    state: draft.state,
+    meal: JSON.parse(draft.payload),
+    record: draft.google_record_name,
+  };
 }
 
 export async function claimMeal(db, owner, id) {
