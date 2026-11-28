@@ -44,6 +44,14 @@ SSL_CERT_FILE=/etc/ssl/cert.pem python3 scripts/check_google_health.py client_se
 
 The Personal-mode Web client passed the local check. Google issued and refreshed access, and the Fitbit Air steps endpoint returned a wearable rollup.
 
+## Hosted daily activity
+
+The Worker includes a read-only `get_daily_activity` tool for wearable steps, distance, and total calories. It defaults to the last seven days in Asia/Kolkata and accepts inclusive ranges of up to 31 days. Google Health supplies the daily aggregates and the tool identifies missing readings separately from recorded zeros.
+
+The default deployment exposes the synthetic tool. The live tool requires `MYFITCOACH_LIVE_GOOGLE_HEALTH=true`, the Site owner's authenticated ID in `MYFITCOACH_OWNER_USER_ID`, and `GOOGLE_HEALTH_CLIENT_ID`, `GOOGLE_HEALTH_CLIENT_SECRET`, and `GOOGLE_HEALTH_REFRESH_TOKEN` in private runtime secrets. Complete the live integration checks below before provisioning the live deployment.
+
+The deployed Worker runs on ChatGPT Sites, so a Mac is needed only for the local setup test. Regular ChatGPT web is verified with the synthetic tool. Mobile app availability still needs an account test.
+
 ## Fitbit Air coverage
 
 The integration will account for all 23 Google Health v4 data types listed for Fitbit Air. Availability depends on account grants, the API's supported operations, and actual recorded values.
