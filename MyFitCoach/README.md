@@ -12,10 +12,42 @@ The live manifest and local credential files are ignored by Git. Use the hosting
 
 Deploy with owner-private access. Install the Site's plugin on the same personal ChatGPT account and open a regular web conversation with both MyFitCoach and Notion selected. Ask ChatGPT to retrieve the mock snapshot, create a child page titled “Mock Fitness Check” under the private Notion test page, read it back, and append “Verified in ChatGPT Web” after approval. Test mobile once web succeeds. Confirm that signed-out visitors and a different account cannot invoke the tool.
 
+The owner-private deployment passed the regular ChatGPT web test. The synthetic step count, verification code, and update were read back from Notion. An anonymous MCP request returned HTTP 401.
+
+## Local Fitbit Air connection check
+
+1. Sign in to Google Cloud with the account you use in Google Health. Create a **Personal mode** project with a **Desktop app** OAuth client and enable the Google Health API in that project.
+2. Download the desktop OAuth JSON and save it locally as `client_secret.json`. Keep the JSON in an ignored path and out of chat.
+3. From this directory, run `python3 scripts/check_google_health.py client_secret.json --show-steps`. Approve read-only activity access in the browser. The script tests an offline token refresh and prints today's wearable step total on your Mac. Omit `--show-steps` to print only availability. The script keeps tokens in memory for the duration of the check.
+
+The first check uses wearable-only data in Asia/Kolkata. Compare the result against Google Health after the Fitbit syncs. The app's overall total can include other sources.
+
+The local Fitbit Air check successfully refreshed a Google access token and found a wearable step rollup. Live results stay on the Mac.
+
+If the Google Health setup wizard created an External project in Testing, add the Fitbit owner's Google account under **Google Auth Platform → Audience → Test users** before running the check. The seven-day OAuth grant applies to this test setup. Use a Personal mode project for ongoing owner-only access.
+
+If Python on macOS reports a certificate verification error, retry with the operating system's CA bundle.
+
+```sh
+SSL_CERT_FILE=/etc/ssl/cert.pem python3 scripts/check_google_health.py client_secret.json
+```
+
+## Fitbit Air coverage
+
+The integration will account for all 23 Google Health v4 data types listed for Fitbit Air. Availability depends on account grants, the API's supported operations, and actual recorded values.
+
+| Area | Data types |
+| --- | --- |
+| Activity | `active-minutes`, `active-zone-minutes`, `distance`, `exercise`, `floors`, `sedentary-period`, `steps`, `swim-lengths-data`, `total-calories` |
+| Heart and fitness | `daily-heart-rate-variability`, `daily-resting-heart-rate`, `daily-vo2-max`, `heart-rate`, `heart-rate-variability`, `irregular-rhythm-notification`, `run-vo2-max`, `vo2-max` |
+| Sleep and breathing | `daily-oxygen-saturation`, `daily-respiratory-rate`, `daily-sleep-temperature-derivations`, `oxygen-saturation`, `respiratory-rate-sleep-summary`, `sleep` |
+
+Report access and measurement availability for each data type. Surface irregular rhythm notifications as recorded events where permitted.
+
 ## Live integration gates
 
 - Verify that the Google Health read-only sync guidance permits on-demand reconciled reads without a datastore. Confirm that the planned transfers to ChatGPT and approved summaries to Notion satisfy Google's Limited Use requirements, including any applicable security assessment.
 - Verify Personal-mode OAuth using the Google account linked to the wearable. Check the granted read-only scopes and offline refresh without displaying live records. Confirm quotas and the additional monthly cost.
-- Record the regular ChatGPT web and Notion test results. Proceed to live integration after the required account, privacy, access, and cost checks pass.
+- Fitbit Air is the target device. Google lists API support for steps, sleep, heart rate, daily HRV, resting heart rate, exercise, and VO₂ max. Actual availability depends on what has synced to the owner's Google Health account. Proceed to live integration after the required account, privacy, access, and cost checks pass.
 
-[Google Health read-only sync guidance](https://developers.google.com/health/data-management#the_read-only_sync_lifecycle) · [Google Health data policy](https://developers.google.com/health/policies/health-api-developer-user-data-policy) · [Google OAuth audience modes](https://support.google.com/cloud/answer/15549945)
+[Google Health device compatibility](https://developers.google.com/health/data-types/device-compatibility) · [Google Health read-only sync guidance](https://developers.google.com/health/data-management#the_read-only_sync_lifecycle) · [Google Health data policy](https://developers.google.com/health/policies/health-api-developer-user-data-policy) · [Google OAuth audience modes](https://support.google.com/cloud/answer/15549945)
