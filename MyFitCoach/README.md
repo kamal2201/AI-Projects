@@ -56,7 +56,6 @@ Read tools use inclusive `start_date` and `end_date` values in `YYYY-MM-DD` form
 | `sync_fitness_data` | Refresh the latest three days in the private datastore |
 | `prepare_meal_log` | Create a private meal draft for review in chat |
 | `confirm_meal_log` | Save the approved draft to Google Health and return the saved record ID |
-| `get_mock_fitness_snapshot` | Return a synthetic fixture for connection testing |
 
 The integration covers [Google’s 23 Fitbit Air data types](https://developers.google.com/health/data-types/device-compatibility). Data availability varies with device usage, recordings, and granted scopes. Session maximum heart rate needs a separate telemetry lookup and is currently unavailable from the workout tool. [Google Health workout fields](https://developers.google.com/health/data-types/workouts)
 
@@ -75,7 +74,7 @@ npm run build
 npm run validate
 ```
 
-Publish through ChatGPT Sites using **Just me** access. Sites applies the migrations and provisions the `DB` binding. Install the provisioned plugin and verify the mock tool from a fresh ChatGPT web conversation before adding Google credentials. [Site-hosted MCP setup](https://help.openai.com/en/articles/20001547-hosting-a-plugin-with-chatgpt-sites)
+Publish through ChatGPT Sites using **Just me** access. Sites applies the migrations and provisions the `DB` binding. Complete Google setup below, then install the provisioned plugin and verify the live tools in a fresh ChatGPT web conversation. [Site-hosted MCP setup](https://help.openai.com/en/articles/20001547-hosting-a-plugin-with-chatgpt-sites)
 
 ### Connect Google Health
 

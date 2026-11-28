@@ -18,28 +18,10 @@ function call(method, params, authenticated = false, env) {
   }), env);
 }
 
-test("advertises the mock tool for Sites discovery", async () => {
+test("returns the supported MCP version for Sites discovery", async () => {
   const discovery = await (await call("server/discover")).json();
   assert.deepEqual(discovery.result.supportedVersions, ["2026-07-28"]);
-  const tools = await (await call("tools/list")).json();
-  assert.equal(tools.result.tools[0].name, "get_mock_fitness_snapshot");
-  assert.equal(tools.result.tools[0].annotations.readOnlyHint, true);
-});
-
-test("returns the synthetic snapshot with a gateway identity", async () => {
-  const response = await call("tools/call", { name: "get_mock_fitness_snapshot" }, true);
-  assert.equal(response.status, 200);
-  assert.equal(response.headers.get("Cache-Control"), "no-store");
-  const { result } = await response.json();
-  assert.equal(result.structuredContent.synthetic, true);
-  assert.equal(result.structuredContent.steps.value, 7420);
-  assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
-});
-
-test("blocks tool calls without a gateway identity", async () => {
-  const response = await call("tools/call", { name: "get_mock_fitness_snapshot" });
-  assert.equal(response.status, 403);
-  assert.equal(await response.text(), "");
+  assert.deepEqual(discovery.result.capabilities, { tools: {} });
 });
 
 const liveEnv = {
@@ -97,13 +79,20 @@ const activityCall = {
   arguments: { start_date: "2025-01-01", end_date: "2025-01-02" },
 };
 
-test("keeps live activity hidden by default and blocks other identities when enabled", async () => {
+test("lists 16 configured tools and blocks unauthenticated and other identities", async () => {
   const disabled = await (await call("tools/list")).json();
-  assert.deepEqual(disabled.result.tools.map(({ name }) => name), ["get_mock_fitness_snapshot"]);
+  assert.deepEqual(disabled.result.tools, []);
   const enabled = await (await call("tools/list", {}, false, liveEnv)).json();
-  assert.ok(enabled.result.tools.some(({ name }) => name === activityCall.name));
-  const denied = await call("tools/call", activityCall, "other-user", liveEnv);
-  assert.equal(denied.status, 403);
+  const activity = enabled.result.tools.find(({ name }) => name === activityCall.name);
+  assert.equal(activity.annotations.readOnlyHint, true);
+  const fullEnv = { ...liveEnv, MYFITCOACH_NUTRITION_WRITES: "true" };
+  const configured = await (await call("tools/list", {}, false, fullEnv)).json();
+  assert.equal(configured.result.tools.length, 16);
+  for (const caller of [false, "other-user"]) {
+    const denied = await call("tools/call", activityCall, caller, liveEnv);
+    assert.equal(denied.status, 403);
+    assert.equal(await denied.text(), "");
+  }
 });
 
 test("rejects invalid ranges before requesting Google access", async () => {
@@ -168,6 +157,7 @@ test("syncs Fitbit into D1 and reads the saved data without reaching Google", as
 
   const response = await call("tools/call", request, true, env);
   const { result } = await response.json();
+  assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
   assert.equal(fetch.mock.callCount(), remoteRequests);
   assert.equal(response.headers.get("Cache-Control"), "no-store");
   assert.deepEqual(result.structuredContent.days, [{

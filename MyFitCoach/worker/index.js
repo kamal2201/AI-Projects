@@ -37,13 +37,6 @@ const activityTool = {
   annotations: readOnly,
 };
 
-const mockTool = {
-  name: "get_mock_fitness_snapshot",
-  description: "Return a synthetic fitness snapshot for the MyFitCoach connection test.",
-  inputSchema: { type: "object", properties: {}, additionalProperties: false },
-  annotations: readOnly,
-};
-
 const syncTool = {
   name: "sync_fitness_data",
   description: "Refresh the latest three days from Google Health into the private Fitbit datastore when the owner asks to sync now.",
@@ -69,14 +62,6 @@ const toolDescriptions = {
 const healthTools = Object.entries(toolDescriptions).map(([name, description]) => ({
   ...activityTool, name, description,
 }));
-
-const snapshot = {
-  synthetic: true,
-  verificationCode: "MYFITCOACH-MOCK-742",
-  date: "2026-01-15",
-  timezone: "Asia/Kolkata",
-  steps: { value: 7420, unit: "steps" },
-};
 
 function rpcResponse(id, payload) {
   return Response.json({ jsonrpc: "2.0", id, ...payload }, {
@@ -544,7 +529,7 @@ export default {
       if (canSync(env) && caller === env.MYFITCOACH_OWNER_USER_ID) {
         return page(`<h1>MyFitCoach</h1><form method="post" action="/admin/sync"><button>Sync Fitbit activity</button></form>`);
       }
-      return new Response("MyFitCoach is running a synthetic connection test.", {
+      return new Response("MyFitCoach. Configure Google Health in Site settings to enable sync.", {
         headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
       });
     }
@@ -576,14 +561,13 @@ export default {
         });
       case "tools/list":
         return rpcResponse(id, { result: { tools: liveConfigured(env)
-          ? [mockTool, activityTool, ...healthTools, ...(canSync(env) ? [syncTool] : []),
-            ...(mealWritingEnabled(env) ? [mealTool, confirmMealTool] : [])] : [mockTool] } });
+          ? [activityTool, ...healthTools, ...(canSync(env) ? [syncTool] : []),
+            ...(mealWritingEnabled(env) ? [mealTool, confirmMealTool] : [])] : [] } });
       case "tools/call":
         // The owner-private Sites gateway authenticates the caller and supplies this header.
         if (!caller) {
           return new Response(null, { status: 403 });
         }
-        if (params?.name === mockTool.name) return toolResult(id, snapshot);
         if (params?.name === syncTool.name && canSync(env)) {
           if (caller !== env.MYFITCOACH_OWNER_USER_ID) return new Response(null, { status: 403 });
           const response = await syncFitness(env, caller, 3);
