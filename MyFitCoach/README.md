@@ -50,7 +50,7 @@ The Worker includes a read-only `get_daily_activity` tool for wearable steps, di
 
 Keep the Site audience owner-private. After deployment, open `/admin/identity` on the signed-in Site to get its authenticated owner ID. Set it as `MYFITCOACH_OWNER_USER_ID` and set `MYFITCOACH_LIVE_GOOGLE_HEALTH=true` to expose the live read tool. The default deployment exposes the synthetic tool.
 
-Configure `GOOGLE_HEALTH_CLIENT_ID`, `GOOGLE_HEALTH_CLIENT_SECRET`, and `GOOGLE_HEALTH_REFRESH_TOKEN` in private runtime secrets to enable sync. Visit the Site homepage as the owner and select **Sync Fitbit activity**. The sync fetches and reconciles 31 days of Google daily summaries and updates existing rows atomically. The ChatGPT tool reads the database without calling Google. If a sync fails, the prior successful data remains available. Automatic sync is pending a check of Sites' unattended access.
+Configure `GOOGLE_HEALTH_CLIENT_ID`, `GOOGLE_HEALTH_CLIENT_SECRET`, and `GOOGLE_HEALTH_REFRESH_TOKEN` in private runtime secrets to enable sync. The private Site's manual **Sync Fitbit activity** button backfills up to 31 days of activity and workouts. An hourly Site automation and the owner-only `sync_fitness_data` ChatGPT tool refresh the latest three calendar days. Ordinary ChatGPT reads use the datastore. If a sync fails, the prior successful data remains available.
 
 On a Mac, copy each credential separately with the commands below. Paste each value directly into its matching field in the private Site's secret settings before running the next command. Approve the Google consent screen during the refresh-token step. Clear the clipboard after saving the last secret.
 

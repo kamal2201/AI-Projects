@@ -51,7 +51,7 @@ const liveEnv = {
   DB: {},
 };
 const origin = "https://example.test";
-const migrations = ["0000_daily_activity", "0001_health_metrics", "0002_meal_drafts"].map((name) =>
+const migrations = ["0000_daily_activity", "0001_health_metrics", "0002_meal_drafts", "0003_sync_lease"].map((name) =>
   readFileSync(new URL(`../drizzle/${name}.sql`, import.meta.url), "utf8"));
 
 function sqliteD1(t) {
@@ -194,7 +194,7 @@ test("reports revoked authorization without including Google's error body", asyn
     { error: "invalid_grant", secret: "should-never-be-returned" },
     { status: 400 },
   ));
-  const response = await sync(liveEnv);
+  const response = await sync({ ...liveEnv, DB: sqliteD1(t) });
   const body = await response.text();
   assert.equal(JSON.parse(body).code, "GOOGLE_REAUTH_REQUIRED");
   assert.doesNotMatch(body, /should-never-be-returned/);
@@ -205,7 +205,7 @@ test("rejects a redirect without forwarding the OAuth request", async (t) => {
     assert.equal(options.redirect, "manual");
     return new Response(null, { status: 302, headers: { Location: "https://elsewhere.test/" } });
   });
-  const response = await sync(liveEnv);
+  const response = await sync({ ...liveEnv, DB: sqliteD1(t) });
   assert.deepEqual(await response.json(), {
     code: "GOOGLE_REQUEST_FAILED", stage: "token", upstream_status: 302,
   });
@@ -325,4 +325,34 @@ test("falls back to the supported oxygen sample list without duplicating timesta
   assert.equal(result.state, "synced");
   assert.equal(result.rows[0].payload.length, 1);
   assert.doesNotMatch(queries[1], /:reconcile/);
+});
+
+test("shares a three-day sync between the owner tool and private service with a concurrency lease", async (t) => {
+  const env = { ...liveEnv, DB: sqliteD1(t) };
+  const params = { name: "sync_fitness_data", arguments: {} };
+  const auto = (headers = {}) => worker.fetch(new Request(`${origin}/admin/auto-sync`, {
+    method: "POST", headers,
+  }), env);
+  let releaseToken;
+  const pendingToken = new Promise((resolve) => { releaseToken = resolve; });
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", async (url) => {
+    requests += 1;
+    if (url.includes("oauth2.googleapis.com")) {
+      await pendingToken;
+      return Response.json({ access_token: "fixture-access-token" });
+    }
+    return Response.json({});
+  });
+  assert.equal((await auto()).status, 403);
+  assert.equal((await call("tools/call", params, "other-user", env)).status, 403);
+  const syncRequest = auto({ "x-myfitcoach-maintenance": "sync" });
+  await new Promise((resolve) => setImmediate(resolve));
+  const competing = await (await call("tools/call", params, true, env)).json();
+  assert.deepEqual(competing.result.structuredContent, { status: "in_progress" });
+  assert.equal(requests, 1);
+  releaseToken();
+  assert.equal((await (await syncRequest).json()).days, 3);
+  const manual = await (await call("tools/call", params, true, env)).json();
+  assert.equal(manual.result.structuredContent.days, 3);
 });

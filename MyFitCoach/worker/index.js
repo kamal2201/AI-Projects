@@ -44,6 +44,13 @@ const mockTool = {
   annotations: readOnly,
 };
 
+const syncTool = {
+  name: "sync_fitness_data",
+  description: "Refresh the latest three days from Google Health into the private Fitbit datastore when the owner asks to sync now.",
+  inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  annotations: { ...readOnly, readOnlyHint: false },
+};
+
 const toolDescriptions = {
   get_sleep: "Read synced sleep sessions, stages, temperature, oxygen, and breathing metrics.",
   get_hrv: "Read synced daily and interval heart rate variability in milliseconds.",
@@ -420,17 +427,25 @@ function privateJson(data, status = 200) {
   return Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
 }
 
-async function syncDailyActivity(request, env, origin, caller) {
-  if (!caller || caller !== env?.MYFITCOACH_OWNER_USER_ID || request.headers.get("Origin") !== origin) {
-    return privateJson({ code: "FORBIDDEN" }, 403);
-  }
+async function syncFitness(env, owner, days) {
   if (!canSync(env)) return privateJson({ code: "SYNC_UNAVAILABLE" }, 503);
 
   const now = new Date();
   const { end, today } = activityRange({}, now);
-  const dates = { start: end - 30 * dayMs, end, today, days: 31 };
-  let stage = "token";
+  const dates = { start: end - (days - 1) * dayMs, end, today, days };
+  const leaseId = crypto.randomUUID();
+  let stage = "datastore";
+  let leased = false;
   try {
+    const lease = await env.DB.prepare(`
+      INSERT INTO fitbit_sync_lease (owner_id, lease_id, expires_at) VALUES (?, ?, ?)
+      ON CONFLICT (owner_id) DO UPDATE SET lease_id = excluded.lease_id, expires_at = excluded.expires_at
+      WHERE fitbit_sync_lease.expires_at <= ?
+      RETURNING lease_id
+    `).bind(owner, leaseId, new Date(now.getTime() + 180_000).toISOString(), now.toISOString()).first();
+    if (!lease) return privateJson({ status: "in_progress" });
+    leased = true;
+    stage = "token";
     const grant = await accessToken(env);
     stage = "rollup";
     const values = await Promise.all(activityMetrics.map((metric) => dailyMetric(grant.token, metric, dates)));
@@ -453,9 +468,9 @@ async function syncDailyActivity(request, env, origin, caller) {
       const [steps, distance, calories] = values.map((metric) => metric.get(day) ?? null);
       return { day, steps, distance, calories };
     });
-    await env.DB.batch([statement.bind(env.MYFITCOACH_OWNER_USER_ID, now.toISOString(), JSON.stringify(rows))]);
+    await env.DB.batch([statement.bind(owner, now.toISOString(), JSON.stringify(rows))]);
     const { states: metrics, errors: metric_errors } = await syncOtherMetrics(env, grant, dates, now.toISOString());
-    const retention = await pruneExpired(env.DB, caller, now);
+    const retention = await pruneExpired(env.DB, owner, now);
     return privateJson({ status: "synced", through: dates.today, synced_at: now.toISOString(), days: dates.days,
       metrics, metric_errors, retention });
   } catch (error) {
@@ -473,7 +488,25 @@ async function syncDailyActivity(request, env, origin, caller) {
       return privateJson({ code: error.status ? "GOOGLE_REQUEST_FAILED" : "GOOGLE_UNREACHABLE", ...details }, 502);
     }
     return privateJson({ code: "SYNC_FAILED", stage }, 502);
+  } finally {
+    if (leased) {
+      try {
+        await env.DB.prepare("DELETE FROM fitbit_sync_lease WHERE owner_id = ? AND lease_id = ?")
+          .bind(owner, leaseId).run();
+      } catch {
+        // The lease expires if the datastore is temporarily unavailable.
+      }
+    }
   }
+}
+
+async function syncDailyActivity(request, env, origin, caller, automated = false) {
+  const isOwner = caller && caller === env?.MYFITCOACH_OWNER_USER_ID && request.headers.get("Origin") === origin;
+  // The Sites gateway verifies private service access before forwarding the request.
+  const isPrivateService = automated && !caller && !request.headers.has("Origin")
+    && request.headers.get("X-MyFitCoach-Maintenance") === "sync";
+  if (!isOwner && !isPrivateService) return privateJson({ code: "FORBIDDEN" }, 403);
+  return syncFitness(env, env?.MYFITCOACH_OWNER_USER_ID, automated ? 3 : 31);
 }
 
 async function maintainRetention(request, env, origin, caller) {
@@ -497,6 +530,9 @@ export default {
     if (mealId) return handleMeal(request, env, origin, caller, mealId);
     if (pathname === "/admin/sync" && request.method === "POST") {
       return syncDailyActivity(request, env, origin, caller);
+    }
+    if (pathname === "/admin/auto-sync" && request.method === "POST") {
+      return syncDailyActivity(request, env, origin, caller, true);
     }
     if (pathname === "/admin/retention" && request.method === "POST") {
       return maintainRetention(request, env, origin, caller);
@@ -540,13 +576,21 @@ export default {
         });
       case "tools/list":
         return rpcResponse(id, { result: { tools: liveConfigured(env)
-          ? [mockTool, activityTool, ...healthTools, ...(mealWritingEnabled(env) ? [mealTool] : [])] : [mockTool] } });
+          ? [mockTool, activityTool, ...healthTools, ...(canSync(env) ? [syncTool] : []),
+            ...(mealWritingEnabled(env) ? [mealTool] : [])] : [mockTool] } });
       case "tools/call":
         // The owner-private Sites gateway authenticates the caller and supplies this header.
         if (!caller) {
           return new Response(null, { status: 403 });
         }
         if (params?.name === mockTool.name) return toolResult(id, snapshot);
+        if (params?.name === syncTool.name && canSync(env)) {
+          if (caller !== env.MYFITCOACH_OWNER_USER_ID) return new Response(null, { status: 403 });
+          const response = await syncFitness(env, caller, 3);
+          const result = await response.json();
+          return response.ok ? toolResult(id, result)
+            : toolError(id, result.code, "Fitbit sync could not complete. Check the private Site.");
+        }
         if (params?.name === mealTool.name && mealWritingEnabled(env)) {
           if (caller !== env.MYFITCOACH_OWNER_USER_ID) return new Response(null, { status: 403 });
           try {

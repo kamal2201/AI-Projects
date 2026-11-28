@@ -240,7 +240,7 @@ function readRequest(type, spec, start, end, pageToken) {
 
 export async function collectMetric(type, spec, grant, dates, googleJson) {
   const end = dates.end;
-  const days = spec.days ?? 7;
+  const days = Math.min(spec.days ?? 7, dates.days ?? 31);
   const start = end - (days - 1) * dayMs;
   const byDay = new Map();
   let state = grant.scopes.has(spec.scope) ? "synced" : "permission_required";
