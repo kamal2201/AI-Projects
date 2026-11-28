@@ -49,17 +49,19 @@ const liveEnv = {
   DB: {},
 };
 const origin = "https://example.test";
-const migration = readFileSync(new URL("../drizzle/0000_daily_activity.sql", import.meta.url), "utf8");
+const migrations = ["0000_daily_activity", "0001_health_metrics", "0002_meal_drafts"].map((name) =>
+  readFileSync(new URL(`../drizzle/${name}.sql`, import.meta.url), "utf8"));
 
 function sqliteD1(t) {
   const database = new DatabaseSync(":memory:");
-  database.exec(migration);
+  for (const migration of migrations) database.exec(migration);
   t.after(() => database.close());
   return {
     prepare(sql) {
       const statement = database.prepare(sql);
       return { bind: (...args) => ({
         all: () => ({ results: statement.all(...args) }),
+        first: () => statement.get(...args) ?? null,
         run: () => statement.run(...args),
       }) };
     },
@@ -119,6 +121,17 @@ test("syncs Fitbit into D1 and reads the saved data without reaching Google", as
       return Response.json({ access_token: "fixture-access-token" });
     }
     assert.equal(options.headers.Authorization, "Bearer fixture-access-token");
+    if (url.includes("/exercise/")) {
+      const startedAt = `${today}T09:00:00+05:30`;
+      return Response.json({ dataPoints: [{ exercise: {
+        interval: { startTime: startedAt, endTime: `${today}T09:40:00+05:30` },
+        exerciseType: "BADMINTON",
+        activeDuration: "2100s",
+        metricsSummary: { caloriesKcal: 220, averageHeartRateBeatsPerMinute: "131",
+          heartRateZoneDurations: { vigorousTime: "500s" } },
+      } }] });
+    }
+    if (options.method === "GET") return Response.json({});
     const body = JSON.parse(options.body);
     assert.equal(body.dataSourceFamily, "users/me/dataSourceFamilies/google-wearables");
     if (url.includes("/steps/")) {
@@ -141,11 +154,13 @@ test("syncs Fitbit into D1 and reads the saved data without reaching Google", as
   assert.equal((await sync(env, "test-owner", "https://other.test")).status, 403);
   const syncResult = await (await sync(env)).json();
   assert.equal(syncResult.status, "synced");
-  assert.equal(fetch.mock.callCount(), 13);
+  assert.equal(syncResult.metrics.exercise, "synced");
+  assert.equal(syncResult.metrics.sleep, "permission_required");
+  const remoteRequests = fetch.mock.callCount();
 
   const response = await call("tools/call", request, true, env);
   const { result } = await response.json();
-  assert.equal(fetch.mock.callCount(), 13);
+  assert.equal(fetch.mock.callCount(), remoteRequests);
   assert.equal(response.headers.get("Cache-Control"), "no-store");
   assert.deepEqual(result.structuredContent.days, [{
     date: today, in_progress: true, synced_at: syncResult.synced_at,
@@ -153,6 +168,18 @@ test("syncs Fitbit into D1 and reads the saved data without reaching Google", as
     distance: { value: 1.25, unit: "km", status: "recorded" },
     totalCalories: { value: null, unit: "kcal", status: "missing" },
   }]);
+  const workouts = await (await call("tools/call", { ...request, name: "get_workouts" }, true, env)).json();
+  const workout = workouts.result.structuredContent.metrics.exercise.days[0].records[0];
+  assert.equal(workout.activity, "BADMINTON");
+  assert.equal(workout.elapsed_seconds, 2400);
+  assert.equal(workout.average_heart_rate_bpm, 131);
+  assert.equal(workout.heart_rate_zones_seconds.vigorous, 500);
+  const availability = await (await call("tools/call", {
+    ...request, name: "get_data_availability",
+  }, true, env)).json();
+  assert.equal(new Set(availability.result.structuredContent.fitbit_air_types).size, 23);
+  assert.equal(availability.result.structuredContent.metrics.sleep.status, "permission_required");
+  assert.equal(fetch.mock.callCount(), remoteRequests);
   syncedSteps = "528";
   assert.equal((await sync(env)).status, 200);
   const updated = await (await call("tools/call", request, true, env)).json();
@@ -203,4 +230,45 @@ test("splits a 31-day range at Google's 14-day limit and retries a throttled req
   assert.equal(attempts, 4);
   assert.deepEqual(stepRanges, [14, 14, 3]);
   assert.equal(result.days, 31);
+});
+
+test("prepares a photo-estimated meal and writes it once only after owner review", async (t) => {
+  const env = { ...liveEnv, DB: sqliteD1(t), MYFITCOACH_NUTRITION_WRITES: "true" };
+  const params = {
+    name: "prepare_meal_log",
+    arguments: {
+      food_and_portion: "Dal and rice <one plate>", consumed_at: "2025-01-01T12:15:00+05:30",
+      meal_type: "LUNCH", estimated: true, calories_kcal: 460, protein_g: 18,
+      carbohydrate_g: 70, fat_g: 10,
+    },
+  };
+  const fetch = t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url === "https://oauth2.googleapis.com/token") {
+      return Response.json({ access_token: "fixture-access", scope: "https://www.googleapis.com/auth/googlehealth.nutrition.writeonly" });
+    }
+    assert.equal(url, "https://health.googleapis.com/v4/users/me/dataTypes/nutrition-log/dataPoints");
+    assert.equal(options.headers.Authorization, "Bearer fixture-access");
+    const { nutritionLog } = JSON.parse(options.body);
+    assert.equal(nutritionLog.foodDisplayName, "Estimated: Dal and rice <one plate>");
+    assert.equal(nutritionLog.interval.startUtcOffset, "19800s");
+    assert.deepEqual(nutritionLog.energy, { kcal: 460 });
+    return Response.json({ done: true, response: { name: "users/test/dataTypes/nutrition-log/dataPoints/321" } });
+  });
+  const prepared = await (await call("tools/call", params, true, env)).json();
+  const repeated = await (await call("tools/call", params, true, env)).json();
+  const draft = prepared.result.structuredContent;
+  assert.equal(draft.review_url, repeated.result.structuredContent.review_url);
+  assert.equal(fetch.mock.callCount(), 0);
+  const review = await worker.fetch(new Request(draft.review_url, {
+    headers: { "oai-authenticated-user-id": "test-owner" },
+  }), env);
+  assert.match(await review.text(), /Dal and rice &lt;one plate&gt;/);
+  const confirm = (source = origin) => worker.fetch(new Request(draft.review_url, {
+    method: "POST", headers: { Origin: source, "oai-authenticated-user-id": "test-owner" },
+  }), env);
+  assert.equal((await confirm("https://other.test")).status, 403);
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.deepEqual(await (await confirm()).json(), { status: "saved" });
+  assert.equal((await confirm()).status, 409);
+  assert.equal(fetch.mock.callCount(), 2);
 });

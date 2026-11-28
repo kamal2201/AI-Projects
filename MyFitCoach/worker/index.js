@@ -1,3 +1,9 @@
+import {
+  collectMetric, compactMetric, extraActivityTypes, fitbitAirTypes,
+  grantedScopes, healthSummaryTypes, metricSpecs, metricTools,
+} from "./fitness-metrics.mjs";
+import { claimMeal, finishMeal, googleMeal, mealTool, prepareMeal, readMeal } from "./meal-logging.mjs";
+
 const protocolVersion = "2026-07-28";
 const timeZone = "Asia/Kolkata";
 const dayMs = 86_400_000;
@@ -36,6 +42,25 @@ const mockTool = {
   inputSchema: { type: "object", properties: {}, additionalProperties: false },
   annotations: readOnly,
 };
+
+const toolDescriptions = {
+  get_sleep: "Read synced sleep sessions, stages, temperature, oxygen, and breathing metrics.",
+  get_hrv: "Read synced daily and interval heart rate variability in milliseconds.",
+  get_resting_heart_rate: "Read synced daily resting heart rate.",
+  get_heart_rate: "Read synced daily minimum, average, and maximum heart rate.",
+  get_workouts: "Read recorded sports and workout sessions, including durations, calories, and available heart-rate zones.",
+  get_cardio_fitness: "Read recorded daily, running, and measured VO₂ max.",
+  get_body_composition: "Read weight and recorded body fat.",
+  get_recovery_summary: "Read sleep, HRV, and resting heart rate together.",
+  get_health_summary: "Read a compact snapshot of the latest available synced health measurements.",
+  get_data_availability: "Read Fitbit Air metric coverage, latest stored data, and paired-device sync timestamps where authorized.",
+  get_irregular_rhythm_notifications: "Read irregular-rhythm notifications recorded by Google Health.",
+  get_nutrition: "Read saved Google Health meal log entries.",
+};
+
+const healthTools = Object.entries(toolDescriptions).map(([name, description]) => ({
+  ...activityTool, name, description,
+}));
 
 const snapshot = {
   synthetic: true,
@@ -105,8 +130,8 @@ class GoogleHealthError extends Error {
   }
 }
 
-async function googleJson(url, options, stage) {
-  for (let attempt = 0; attempt < 2; attempt++) {
+async function googleJson(url, options, stage, retry = true) {
+  for (let attempt = 0; attempt < (retry ? 2 : 1); attempt++) {
     let response;
     try {
       response = await fetch(url, {
@@ -119,7 +144,7 @@ async function googleJson(url, options, stage) {
     if (response.ok) return response.json();
     const retryAfter = response.headers.get("Retry-After");
     const delay = retryAfter === null ? 300 : Number(retryAfter) * 1000;
-    if (attempt === 0 && [429, 502, 503, 504].includes(response.status) && delay >= 0 && delay <= 1000) {
+    if (retry && attempt === 0 && [429, 502, 503, 504].includes(response.status) && delay >= 0 && delay <= 1000) {
       await response.body?.cancel();
       await new Promise((resolve) => setTimeout(resolve, delay));
       continue;
@@ -142,7 +167,7 @@ async function accessToken(env) {
   if (typeof data.access_token !== "string" || !data.access_token) {
     throw new GoogleHealthError(502, "token");
   }
-  return data.access_token;
+  return { token: data.access_token, scopes: grantedScopes(data.scope) };
 }
 
 async function dailyMetric(token, metric, dates) {
@@ -195,6 +220,72 @@ function canSync(env) {
     env.GOOGLE_HEALTH_CLIENT_SECRET && env.GOOGLE_HEALTH_REFRESH_TOKEN;
 }
 
+function mealWritingEnabled(env) {
+  return canSync(env) && env.MYFITCOACH_NUTRITION_WRITES === "true";
+}
+
+function page(html) {
+  return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><title>MyFitCoach</title>${html}</html>`, {
+    headers: {
+      "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+      "Content-Security-Policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'",
+    },
+  });
+}
+
+function escapeHtml(value) {
+  const entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+  return String(value).replace(/[&<>"']/g, (character) => entities[character]);
+}
+
+async function handleMeal(request, env, origin, caller, id) {
+  if (!mealWritingEnabled(env) || caller !== env.MYFITCOACH_OWNER_USER_ID) {
+    return privateJson({ code: "FORBIDDEN" }, 403);
+  }
+  const draft = await readMeal(env.DB, caller, id);
+  if (!draft) return privateJson({ code: "MEAL_NOT_FOUND" }, 404);
+  if (request.method === "GET") {
+    const meal = draft.meal;
+    const button = draft.state === "draft"
+      ? '<form method="post"><button>Add to Google Health</button></form>' : "";
+    return page(`<h1>Review meal log</h1><p>${escapeHtml(meal.food_and_portion)}</p>
+      <p>${escapeHtml(meal.meal_type)} at ${escapeHtml(new Intl.DateTimeFormat("en-IN", {
+        timeZone, dateStyle: "medium", timeStyle: "short",
+      }).format(new Date(meal.consumed_at)))} (${timeZone})</p>
+      <p>${meal.estimated ? "Estimated from the details provided. " : ""}${meal.calories_kcal} kcal,
+      ${meal.protein_g} g protein, ${meal.carbohydrate_g} g carbohydrates, ${meal.fat_g} g fat.</p>
+      <p>Status ${escapeHtml(draft.state)}</p>${button}`);
+  }
+  if (request.method !== "POST" || request.headers.get("Origin") !== origin) {
+    return privateJson({ code: "FORBIDDEN" }, 403);
+  }
+  if (draft.state !== "draft") return privateJson({ code: "MEAL_ALREADY_PROCESSED", status: draft.state }, 409);
+  let grant;
+  try {
+    grant = await accessToken(env);
+  } catch {
+    return privateJson({ code: "GOOGLE_REAUTH_REQUIRED" }, 502);
+  }
+  if (!grant.scopes.has("nutrition.writeonly")) return privateJson({ code: "NUTRITION_WRITE_SCOPE_REQUIRED" }, 403);
+  const meal = await claimMeal(env.DB, caller, id);
+  if (!meal) return privateJson({ code: "MEAL_ALREADY_PROCESSED" }, 409);
+  let record;
+  try {
+    const operation = await googleJson("https://health.googleapis.com/v4/users/me/dataTypes/nutrition-log/dataPoints", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${grant.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(googleMeal(meal)),
+    }, "nutrition-log", false);
+    if (operation.done && !operation.error) record = operation.response?.name;
+  } catch (error) {
+    const state = error.status >= 400 && error.status < 500 ? "failed" : "uncertain";
+    await finishMeal(env.DB, caller, id, state);
+    return privateJson({ code: "MEAL_WRITE_FAILED", status: state }, 502);
+  }
+  await finishMeal(env.DB, caller, id, record ? "saved" : "uncertain", record);
+  return privateJson({ status: record ? "saved" : "uncertain" }, record ? 200 : 502);
+}
+
 async function dailyActivity(id, args, env) {
   const now = new Date();
   const dates = activityRange(args, now);
@@ -202,12 +293,22 @@ async function dailyActivity(id, args, env) {
     return toolError(id, "INVALID_DATE_RANGE", "Use valid dates through today and request at most 31 days.");
   }
   try {
+    const days = await savedDailyActivity(env, dates);
+    const extended_activity = await savedMetrics(env, extraActivityTypes, dates);
+    return toolResult(id, { time_zone: timeZone, source: "Synced Google Health v4 wearable rollups",
+      days, extended_activity });
+  } catch {
+    return toolError(id, "DATASTORE_UNAVAILABLE", "The Fitbit datastore could not be read.");
+  }
+}
+
+async function savedDailyActivity(env, dates) {
     const { results } = await env.DB.prepare(`
       SELECT day, steps, distance_km, total_calories_kcal, synced_at
       FROM daily_activity WHERE owner_id = ? AND day BETWEEN ? AND ?
     `).bind(env.MYFITCOACH_OWNER_USER_ID, isoDay(dates.start), isoDay(dates.end)).all();
     const rows = new Map(results.map((row) => [row.day, row]));
-    const days = Array.from({ length: dates.days }, (_, index) => {
+    return Array.from({ length: dates.days }, (_, index) => {
       const date = isoDay(dates.start + index * dayMs);
       const row = rows.get(date);
       const measurements = Object.fromEntries(activityMetrics.map(({ key, unit, column }) => {
@@ -216,10 +317,92 @@ async function dailyActivity(id, args, env) {
       }));
       return { date, in_progress: date === dates.today, synced_at: row?.synced_at ?? null, ...measurements };
     });
-    return toolResult(id, { time_zone: timeZone, source: "Synced Google Health v4 wearable rollups", days });
+}
+
+async function savedMetrics(env, types, dates) {
+  const { results } = await env.DB.prepare(`
+    SELECT metric, day, state, payload, synced_at
+    FROM daily_health_metrics
+    WHERE owner_id = ? AND day BETWEEN ? AND ? AND metric IN (${types.map(() => "?").join(",")})
+    ORDER BY day DESC
+  `).bind(env.MYFITCOACH_OWNER_USER_ID, isoDay(dates.start), isoDay(dates.end), ...types).all();
+  const grouped = Object.fromEntries(types.map((type) => [type, { status: "not_synced", days: [] }]));
+  for (const row of results) {
+    const metric = grouped[row.metric];
+    const records = compactMetric(row.metric, JSON.parse(row.payload));
+    const status = row.state === "synced" ? (records.length ? "recorded" : "missing") : row.state;
+    if (metric.status === "not_synced" || status === "recorded") metric.status = status;
+    metric.days.push({ date: row.day, synced_at: row.synced_at, status, records });
+  }
+  return grouped;
+}
+
+async function readHealthTool(id, name, args, env) {
+  const dates = activityRange(args, new Date());
+  if (!dates) return toolError(id, "INVALID_DATE_RANGE", "Use valid dates through today and request at most 31 days.");
+  try {
+    const overview = name === "get_health_summary" || name === "get_data_availability";
+    const types = name === "get_data_availability" ? Object.keys(metricSpecs)
+      : name === "get_health_summary" ? healthSummaryTypes : metricTools[name];
+    const metrics = await savedMetrics(env, types, dates);
+    const base = { time_zone: timeZone, source: "Saved Google Health v4 measurements" };
+    if (!overview) return toolResult(id, { ...base, metrics });
+
+    const daily = await savedDailyActivity(env, dates);
+    if (name === "get_health_summary") {
+      const latest = Object.fromEntries(types.map((type) => {
+        const metric = metrics[type];
+        return [type, { status: metric.status, latest: metric.days.find((day) => day.status === "recorded") ?? null }];
+      }));
+      return toolResult(id, { ...base, daily_activity: daily.at(-1), metrics: latest });
+    }
+
+    const availability = Object.fromEntries(types.map((type) => {
+      const metric = metrics[type];
+      return [type, {
+        status: metric.status, latest_record_date: metric.days.find((day) => day.status === "recorded")?.date ?? null,
+        last_synced_at: metric.days[0]?.synced_at ?? null, read_scope: metricSpecs[type].scope,
+      }];
+    }));
+    for (const { key, type } of activityMetrics) {
+      const latest = daily.findLast((day) => day[key].status === "recorded");
+      availability[type] = {
+        status: latest ? "recorded" : daily.at(-1)[key].status,
+        latest_record_date: latest?.date ?? null,
+        last_synced_at: daily.findLast((day) => day.synced_at)?.synced_at ?? null,
+      };
+    }
+    return toolResult(id, { ...base, fitbit_air_types: fitbitAirTypes, metrics: availability,
+      paired_devices: metrics["paired-devices"].days.find((day) => day.records.length)?.records ?? [] });
   } catch {
     return toolError(id, "DATASTORE_UNAVAILABLE", "The Fitbit datastore could not be read.");
   }
+}
+
+async function syncOtherMetrics(env, grant, dates, syncedAt) {
+  const entries = Object.entries(metricSpecs);
+  const states = {};
+  const insert = env.DB.prepare(`
+    INSERT INTO daily_health_metrics (owner_id, metric, day, state, payload, synced_at)
+    SELECT ?, ?, json_extract(value, '$.day'), ?, json_extract(value, '$.payload'), ?
+    FROM json_each(?) WHERE 1
+    ON CONFLICT (owner_id, metric, day) DO UPDATE SET
+      state = excluded.state, payload = excluded.payload, synced_at = excluded.synced_at
+    WHERE excluded.synced_at >= daily_health_metrics.synced_at
+      AND excluded.state != 'sync_failed'
+  `);
+  for (let offset = 0; offset < entries.length; offset += 4) {
+    const batch = entries.slice(offset, offset + 4);
+    const collected = await Promise.all(batch.map(([type, spec]) => collectMetric(type, spec, grant, dates, googleJson)));
+    const writes = [];
+    for (const metric of collected) {
+      states[metric.type] = metric.state;
+      const rows = metric.rows.length ? metric.rows : [{ day: dates.today, payload: [] }];
+      writes.push(insert.bind(env.MYFITCOACH_OWNER_USER_ID, metric.type, metric.state, syncedAt, JSON.stringify(rows)));
+    }
+    await env.DB.batch(writes);
+  }
+  return states;
 }
 
 function privateJson(data, status = 200) {
@@ -237,14 +420,16 @@ async function syncDailyActivity(request, env, origin, caller) {
   const dates = { start: end - 30 * dayMs, end, today, days: 31 };
   let stage = "token";
   try {
-    const token = await accessToken(env);
+    const grant = await accessToken(env);
     stage = "rollup";
-    const values = await Promise.all(activityMetrics.map((metric) => dailyMetric(token, metric, dates)));
+    const values = await Promise.all(activityMetrics.map((metric) => dailyMetric(grant.token, metric, dates)));
     stage = "datastore";
     const statement = env.DB.prepare(`
       INSERT INTO daily_activity
         (owner_id, day, steps, distance_km, total_calories_kcal, synced_at)
-      VALUES (?, ?, ?, ?, ?, ?)
+      SELECT ?, json_extract(value, '$.day'), json_extract(value, '$.steps'),
+        json_extract(value, '$.distance'), json_extract(value, '$.calories'), ?
+      FROM json_each(?) WHERE 1
       ON CONFLICT (owner_id, day) DO UPDATE SET
         steps = excluded.steps,
         distance_km = excluded.distance_km,
@@ -252,13 +437,14 @@ async function syncDailyActivity(request, env, origin, caller) {
         synced_at = excluded.synced_at
       WHERE excluded.synced_at >= daily_activity.synced_at
     `);
-    const statements = Array.from({ length: dates.days }, (_, index) => {
+    const rows = Array.from({ length: dates.days }, (_, index) => {
       const day = isoDay(dates.start + index * dayMs);
-      return statement.bind(env.MYFITCOACH_OWNER_USER_ID, day,
-        ...values.map((metric) => metric.get(day) ?? null), now.toISOString());
+      const [steps, distance, calories] = values.map((metric) => metric.get(day) ?? null);
+      return { day, steps, distance, calories };
     });
-    await env.DB.batch(statements);
-    return privateJson({ status: "synced", through: dates.today, synced_at: now.toISOString(), days: dates.days });
+    await env.DB.batch([statement.bind(env.MYFITCOACH_OWNER_USER_ID, now.toISOString(), JSON.stringify(rows))]);
+    const metrics = await syncOtherMetrics(env, grant, dates, now.toISOString());
+    return privateJson({ status: "synced", through: dates.today, synced_at: now.toISOString(), days: dates.days, metrics });
   } catch (error) {
     if (error instanceof GoogleHealthError) {
       const details = { stage: error.stage, upstream_status: error.status || null };
@@ -281,6 +467,8 @@ export default {
   async fetch(request, env) {
     const { pathname, origin } = new URL(request.url);
     const caller = request.headers.get("oai-authenticated-user-id");
+    const mealId = pathname.match(/^\/admin\/meals\/([a-f0-9-]{36})$/)?.[1];
+    if (mealId) return handleMeal(request, env, origin, caller, mealId);
     if (pathname === "/admin/sync" && request.method === "POST") {
       return syncDailyActivity(request, env, origin, caller);
     }
@@ -289,16 +477,7 @@ export default {
     }
     if (pathname === "/" && request.method === "GET") {
       if (canSync(env) && caller === env.MYFITCOACH_OWNER_USER_ID) {
-        return new Response(`<!doctype html><html lang="en"><meta charset="utf-8">
-          <title>MyFitCoach</title><h1>MyFitCoach</h1>
-          <form method="post" action="/admin/sync"><button>Sync Fitbit activity</button></form>
-          </html>`, {
-          headers: {
-            "Content-Type": "text/html; charset=utf-8",
-            "Cache-Control": "no-store",
-            "Content-Security-Policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'",
-          },
-        });
+        return page(`<h1>MyFitCoach</h1><form method="post" action="/admin/sync"><button>Sync Fitbit activity</button></form>`);
       }
       return new Response("MyFitCoach is running a synthetic connection test.", {
         headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
@@ -331,16 +510,28 @@ export default {
           result: { supportedVersions: [protocolVersion], capabilities: { tools: {} } },
         });
       case "tools/list":
-        return rpcResponse(id, { result: { tools: liveConfigured(env) ? [mockTool, activityTool] : [mockTool] } });
+        return rpcResponse(id, { result: { tools: liveConfigured(env)
+          ? [mockTool, activityTool, ...healthTools, ...(mealWritingEnabled(env) ? [mealTool] : [])] : [mockTool] } });
       case "tools/call":
         // The owner-private Sites gateway authenticates the caller and supplies this header.
         if (!caller) {
           return new Response(null, { status: 403 });
         }
         if (params?.name === mockTool.name) return toolResult(id, snapshot);
-        if (params?.name === activityTool.name && liveConfigured(env)) {
+        if (params?.name === mealTool.name && mealWritingEnabled(env)) {
           if (caller !== env.MYFITCOACH_OWNER_USER_ID) return new Response(null, { status: 403 });
-          return dailyActivity(id, params.arguments === undefined ? {} : params.arguments, env);
+          try {
+            const draft = await prepareMeal(env.DB, caller, params.arguments, origin);
+            return draft ? toolResult(id, draft) : toolError(id, "INVALID_MEAL",
+              "Supply a meal time with timezone, food and portion, and reviewed nutrition values.");
+          } catch {
+            return toolError(id, "MEAL_DRAFT_UNAVAILABLE", "The meal draft could not be prepared.");
+          }
+        }
+        if (liveConfigured(env) && (params?.name === activityTool.name || Object.hasOwn(toolDescriptions, params?.name))) {
+          if (caller !== env.MYFITCOACH_OWNER_USER_ID) return new Response(null, { status: 403 });
+          const args = params.arguments === undefined ? {} : params.arguments;
+          return params.name === activityTool.name ? dailyActivity(id, args, env) : readHealthTool(id, params.name, args, env);
         }
         return rpcError(id, -32602, "Unknown tool");
       default:

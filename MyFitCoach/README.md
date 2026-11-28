@@ -44,7 +44,7 @@ SSL_CERT_FILE=/etc/ssl/cert.pem python3 scripts/check_google_health.py client_se
 
 The Personal-mode Web client passed the local check. Google issued and refreshed access, and the Fitbit Air steps endpoint returned a wearable rollup.
 
-## Hosted daily activity
+## Hosted fitness tools
 
 The Worker includes a read-only `get_daily_activity` tool for wearable steps, distance, and total calories. It reads saved daily rollups from a private Sites D1 database. It defaults to the last seven days in Asia/Kolkata and accepts inclusive ranges of up to 31 days. Results include the last successful sync per day and distinguish missing readings, recorded zeros, and dates that have never synced.
 
@@ -61,6 +61,20 @@ On a Mac, copy each credential separately with the commands below. Paste each va
 | `GOOGLE_HEALTH_REFRESH_TOKEN` | `SSL_CERT_FILE=/etc/ssl/cert.pem python3 scripts/check_google_health.py client_secret_personal.json --copy-hosted-secret refresh_token` |
 
 The deployed Worker runs on ChatGPT Sites, so a Mac is needed only for the local setup test. Regular ChatGPT web is verified with the synthetic tool. Mobile app availability still needs an account test.
+
+The plugin also exposes the saved workout, sleep, HRV, resting heart rate, heart rate, cardio fitness, body composition, recovery, health summary, and data availability tools. Google Health's exercise summaries can include type, duration, calories, average heart rate, and heart-rate zones. Per-workout maximum heart rate requires a separate telemetry lookup. Saved records show their sync date, and the availability tool reports missing permissions and incomplete coverage.
+
+## Nutrition logging
+
+The nutrition tool shows saved food and hydration logs. Enable meal writes only after obtaining the dedicated Google nutrition write scope and setting `MYFITCOACH_NUTRITION_WRITES=true`. The existing client ID and secret stay in place when refreshing the grant.
+
+```sh
+SSL_CERT_FILE=/etc/ssl/cert.pem python3 scripts/check_google_health.py client_secret_personal.json --full-fitbit --nutrition-write --copy-hosted-secret refresh_token
+```
+
+Paste the new token into the private Site's `GOOGLE_HEALTH_REFRESH_TOKEN` secret, then publish the settings. Omit `--nutrition-write` for a read-only expanded grant.
+
+Ask ChatGPT to estimate the foods and portions from your photo or description and prepare a meal log. Review the estimate in the private confirmation page. Confirming there writes one meal to Google Health. The photo stays in ChatGPT. The Site receives the meal description, time, and reviewed estimates. Google creates these entries as custom foods. Review the portions and nutrition values before confirming, since Google does not support editing this entry type after creation.
 
 ## Fitbit Air coverage
 

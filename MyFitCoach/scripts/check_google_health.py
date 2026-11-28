@@ -20,6 +20,11 @@ from zoneinfo import ZoneInfo
 
 
 SCOPE = "https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly"
+FITBIT_SCOPES = tuple("https://www.googleapis.com/auth/googlehealth." + suffix for suffix in (
+    "health_metrics_and_measurements.readonly", "sleep.readonly", "irn.readonly",
+    "settings.readonly", "nutrition.readonly",
+))
+NUTRITION_WRITE_SCOPE = "https://www.googleapis.com/auth/googlehealth.nutrition.writeonly"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 STEPS_URL = "https://health.googleapis.com/v4/users/me/dataTypes/steps/dataPoints:dailyRollUp"
 WEB_CALLBACK_PORT = 8765
@@ -40,7 +45,7 @@ def load_client(path):
     return {"client_id": client["client_id"], "client_secret": client["client_secret"]}, callback_port
 
 
-def authorize(client_id, callback_port):
+def authorize(client_id, callback_port, scopes):
     state = secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
@@ -72,7 +77,7 @@ def authorize(client_id, callback_port):
             "client_id": client_id,
             "redirect_uri": redirect_uri,
             "response_type": "code",
-            "scope": SCOPE,
+            "scope": " ".join(scopes),
             "state": state,
             "code_challenge": challenge.rstrip(b"=").decode(),
             "code_challenge_method": "S256",
@@ -80,7 +85,7 @@ def authorize(client_id, callback_port):
             "prompt": "consent",
         })
         url = f"https://accounts.google.com/o/oauth2/v2/auth?{query}"
-        print("Approve read-only activity access using your Google Health account.", flush=True)
+        print("Review the requested Google Health access in your browser.", flush=True)
         if not webbrowser.open(url):
             print(url, flush=True)
         deadline = time.monotonic() + 180
@@ -134,6 +139,8 @@ def copy_secret(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("credentials", type=Path, help="Downloaded Google OAuth client JSON")
+    parser.add_argument("--full-fitbit", action="store_true", help="Request read access for all supported Fitbit metrics")
+    parser.add_argument("--nutrition-write", action="store_true", help="Also request write access for approved meal logs")
     options = parser.add_mutually_exclusive_group()
     options.add_argument("--show-steps", action="store_true", help="Print the count locally")
     options.add_argument("--copy-hosted-secret", choices=("client_id", "client_secret", "refresh_token"),
@@ -159,7 +166,14 @@ def main():
                 "Continue in Google only if you approve this use.",
                 flush=True,
             )
-        grant = authorize(client["client_id"], callback_port)
+        scopes = [SCOPE]
+        if args.full_fitbit:
+            scopes.extend(FITBIT_SCOPES)
+            print("Expanded reads include workouts, sleep, vitals, recorded rhythm alerts, nutrition and device sync.")
+        if args.nutrition_write:
+            scopes.append(NUTRITION_WRITE_SCOPE)
+            print("Meal writing allows an entry to be added after you confirm it on the private Site.")
+        grant = authorize(client["client_id"], callback_port, scopes)
         tokens = token_request({**client, **grant, "grant_type": "authorization_code"})
         if not tokens.get("refresh_token"):
             parser.exit(1, "Google did not issue an offline refresh token.\n")
