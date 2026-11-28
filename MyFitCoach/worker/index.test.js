@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import worker from "./index.js";
 
@@ -44,7 +46,42 @@ const liveEnv = {
   GOOGLE_HEALTH_CLIENT_ID: "fixture-id",
   GOOGLE_HEALTH_CLIENT_SECRET: "fixture-secret",
   GOOGLE_HEALTH_REFRESH_TOKEN: "fixture-refresh-token",
+  DB: {},
 };
+const origin = "https://example.test";
+const migration = readFileSync(new URL("../drizzle/0000_daily_activity.sql", import.meta.url), "utf8");
+
+function sqliteD1(t) {
+  const database = new DatabaseSync(":memory:");
+  database.exec(migration);
+  t.after(() => database.close());
+  return {
+    prepare(sql) {
+      const statement = database.prepare(sql);
+      return { bind: (...args) => ({
+        all: () => ({ results: statement.all(...args) }),
+        run: () => statement.run(...args),
+      }) };
+    },
+    async batch(statements) {
+      database.exec("BEGIN");
+      try {
+        for (const statement of statements) statement.run();
+        database.exec("COMMIT");
+      } catch (error) {
+        database.exec("ROLLBACK");
+        throw error;
+      }
+    },
+  };
+}
+
+function sync(env, caller = "test-owner", requestOrigin = origin) {
+  return worker.fetch(new Request(`${origin}/admin/sync`, {
+    method: "POST",
+    headers: { Origin: requestOrigin, "oai-authenticated-user-id": caller },
+  }), env);
+}
 const activityCall = {
   name: "get_daily_activity",
   arguments: { start_date: "2025-01-01", end_date: "2025-01-02" },
@@ -69,11 +106,12 @@ test("rejects invalid ranges before requesting Google access", async () => {
   assert.equal(response.result.structuredContent.code, "INVALID_DATE_RANGE");
 });
 
-test("refreshes once, follows pagination, and preserves missing readings and zero", async (t) => {
-  const firstDay = { year: 2025, month: 1, day: 1 };
-  const secondDay = { ...firstDay, day: 2 };
-  const firstPoint = { civilStartTime: { date: firstDay } };
-  const secondPoint = { civilStartTime: { date: secondDay } };
+test("syncs Fitbit into D1 and reads the saved data without reaching Google", async (t) => {
+  const env = { ...liveEnv, DB: sqliteD1(t) };
+  const today = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Kolkata" }).format(new Date());
+  const [year, month, day] = today.split("-").map(Number);
+  const point = { civilStartTime: { date: { year, month, day } } };
+  let syncedSteps = "0";
   const fetch = t.mock.method(globalThis, "fetch", async (url, options) => {
     if (url === "https://oauth2.googleapis.com/token") {
       assert.equal(options.body.get("grant_type"), "refresh_token");
@@ -82,41 +120,42 @@ test("refreshes once, follows pagination, and preserves missing readings and zer
     assert.equal(options.headers.Authorization, "Bearer fixture-access-token");
     const body = JSON.parse(options.body);
     assert.equal(body.dataSourceFamily, "users/me/dataSourceFamilies/google-wearables");
-    assert.deepEqual(body.range.start.date, firstDay);
-    assert.deepEqual(body.range.end.date, { ...firstDay, day: 3 });
     if (url.includes("/steps/")) {
       if (body.pageToken === "next") {
-        return Response.json({ rollupDataPoints: [{ ...secondPoint, steps: { countSum: "528" } }] });
+        return Response.json({ rollupDataPoints: [{ ...point, steps: { countSum: syncedSteps } }] });
       }
-      return Response.json({
-        rollupDataPoints: [{ ...firstPoint, steps: { countSum: "0" } }],
-        nextPageToken: "next",
-      });
+      return Response.json({ nextPageToken: "next" });
     }
     if (url.includes("/distance/")) {
-      return Response.json({ rollupDataPoints: [{ ...firstPoint, distance: { millimetersSum: "1250000" } }] });
+      return Response.json({ rollupDataPoints: [{ ...point, distance: { millimetersSum: "1250000" } }] });
     }
-    return Response.json({ rollupDataPoints: [{ ...firstPoint, totalCalories: { kcalSum: 412.5 } }] });
+    return Response.json({});
   });
 
-  const response = await call("tools/call", activityCall, true, liveEnv);
+  const request = { ...activityCall, arguments: { start_date: today, end_date: today } };
+  const unsynced = await (await call("tools/call", request, true, env)).json();
+  assert.equal(unsynced.result.structuredContent.days[0].steps.status, "not_synced");
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal((await sync(env, "other-user")).status, 403);
+  assert.equal((await sync(env, "test-owner", "https://other.test")).status, 403);
+  const syncResult = await (await sync(env)).json();
+  assert.equal(syncResult.status, "synced");
+  assert.equal(fetch.mock.callCount(), 13);
+
+  const response = await call("tools/call", request, true, env);
   const { result } = await response.json();
-  assert.equal(fetch.mock.callCount(), 5);
+  assert.equal(fetch.mock.callCount(), 13);
   assert.equal(response.headers.get("Cache-Control"), "no-store");
-  assert.deepEqual(result.structuredContent.days, [
-    {
-      date: "2025-01-01", in_progress: false,
-      steps: { value: 0, unit: "steps", status: "recorded" },
-      distance: { value: 1.25, unit: "km", status: "recorded" },
-      totalCalories: { value: 412.5, unit: "kcal", status: "recorded" },
-    },
-    {
-      date: "2025-01-02", in_progress: false,
-      steps: { value: 528, unit: "steps", status: "recorded" },
-      distance: { value: null, unit: "km", status: "missing" },
-      totalCalories: { value: null, unit: "kcal", status: "missing" },
-    },
-  ]);
+  assert.deepEqual(result.structuredContent.days, [{
+    date: today, in_progress: true, synced_at: syncResult.synced_at,
+    steps: { value: 0, unit: "steps", status: "recorded" },
+    distance: { value: 1.25, unit: "km", status: "recorded" },
+    totalCalories: { value: null, unit: "kcal", status: "missing" },
+  }]);
+  syncedSteps = "528";
+  assert.equal((await sync(env)).status, 200);
+  const updated = await (await call("tools/call", request, true, env)).json();
+  assert.equal(updated.result.structuredContent.days[0].steps.value, 528);
 });
 
 test("reports revoked authorization without including Google's error body", async (t) => {
@@ -124,9 +163,9 @@ test("reports revoked authorization without including Google's error body", asyn
     { error: "invalid_grant", secret: "should-never-be-returned" },
     { status: 400 },
   ));
-  const response = await call("tools/call", activityCall, true, liveEnv);
+  const response = await sync(liveEnv);
   const body = await response.text();
-  assert.equal(JSON.parse(body).result.structuredContent.code, "GOOGLE_REAUTH_REQUIRED");
+  assert.equal(JSON.parse(body).code, "GOOGLE_REAUTH_REQUIRED");
   assert.doesNotMatch(body, /should-never-be-returned/);
 });
 
@@ -141,17 +180,14 @@ test("splits a 31-day range at Google's 14-day limit and retries a throttled req
       attempts += 1;
       if (attempts === 1) return new Response(null, { status: 429, headers: { "Retry-After": "0" } });
       const { range } = JSON.parse(options.body);
-      stepRanges.push([range.start.date.day, range.end.date.day]);
+      const day = ({ year, month, day: dayOfMonth }) => Date.UTC(year, month - 1, dayOfMonth);
+      stepRanges.push((day(range.end.date) - day(range.start.date)) / 86_400_000);
     }
     return Response.json({});
   });
 
-  const request = {
-    ...activityCall, arguments: { start_date: "2025-01-01", end_date: "2025-01-31" },
-  };
-  const { result } = await (await call("tools/call", request, true, liveEnv)).json();
+  const result = await (await sync({ ...liveEnv, DB: sqliteD1(t) })).json();
   assert.equal(attempts, 4);
-  assert.deepEqual(stepRanges, [[1, 15], [15, 29], [29, 1]]);
-  assert.equal(result.structuredContent.days.length, 31);
-  assert.equal(result.structuredContent.days.at(-1).date, "2025-01-31");
+  assert.deepEqual(stepRanges, [14, 14, 3]);
+  assert.equal(result.days, 31);
 });

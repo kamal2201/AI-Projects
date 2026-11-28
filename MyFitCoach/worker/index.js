@@ -4,9 +4,9 @@ const dayMs = 86_400_000;
 const wearables = "users/me/dataSourceFamilies/google-wearables";
 
 const activityMetrics = [
-  { type: "steps", key: "steps", field: "countSum", unit: "steps", divisor: 1 },
-  { type: "distance", key: "distance", field: "millimetersSum", unit: "km", divisor: 1_000_000 },
-  { type: "total-calories", key: "totalCalories", field: "kcalSum", unit: "kcal", divisor: 1 },
+  { type: "steps", key: "steps", field: "countSum", column: "steps", unit: "steps", divisor: 1 },
+  { type: "distance", key: "distance", field: "millimetersSum", column: "distance_km", unit: "km", divisor: 1_000_000 },
+  { type: "total-calories", key: "totalCalories", field: "kcalSum", column: "total_calories_kcal", unit: "kcal", divisor: 1 },
 ];
 
 const readOnly = {
@@ -18,7 +18,7 @@ const readOnly = {
 
 const activityTool = {
   name: "get_daily_activity",
-  description: "Read Google Health wearable steps, distance, and calories for up to 31 calendar days in Asia/Kolkata.",
+  description: "Read saved Fitbit steps, distance, and calories for up to 31 days in Asia/Kolkata. Includes sync freshness.",
   inputSchema: {
     type: "object",
     properties: {
@@ -181,8 +181,11 @@ async function dailyMetric(token, metric, dates) {
 }
 
 function liveConfigured(env) {
-  return env?.MYFITCOACH_LIVE_GOOGLE_HEALTH === "true" &&
-    env.MYFITCOACH_OWNER_USER_ID && env.GOOGLE_HEALTH_CLIENT_ID &&
+  return env?.MYFITCOACH_LIVE_GOOGLE_HEALTH === "true" && env.MYFITCOACH_OWNER_USER_ID && env.DB;
+}
+
+function canSync(env) {
+  return liveConfigured(env) && env.GOOGLE_HEALTH_CLIENT_ID &&
     env.GOOGLE_HEALTH_CLIENT_SECRET && env.GOOGLE_HEALTH_REFRESH_TOKEN;
 }
 
@@ -193,37 +196,98 @@ async function dailyActivity(id, args, env) {
     return toolError(id, "INVALID_DATE_RANGE", "Use valid dates through today and request at most 31 days.");
   }
   try {
-    const token = await accessToken(env);
-    const values = await Promise.all(activityMetrics.map((metric) => dailyMetric(token, metric, dates)));
+    const { results } = await env.DB.prepare(`
+      SELECT day, steps, distance_km, total_calories_kcal, synced_at
+      FROM daily_activity WHERE owner_id = ? AND day BETWEEN ? AND ?
+    `).bind(env.MYFITCOACH_OWNER_USER_ID, isoDay(dates.start), isoDay(dates.end)).all();
+    const rows = new Map(results.map((row) => [row.day, row]));
     const days = Array.from({ length: dates.days }, (_, index) => {
       const date = isoDay(dates.start + index * dayMs);
-      const measurements = Object.fromEntries(activityMetrics.map(({ key, unit }, i) => {
-        const value = values[i].get(date) ?? null;
-        return [key, { value, unit, status: value === null ? "missing" : "recorded" }];
+      const row = rows.get(date);
+      const measurements = Object.fromEntries(activityMetrics.map(({ key, unit, column }) => {
+        const value = row?.[column] ?? null;
+        return [key, { value, unit, status: value !== null ? "recorded" : row ? "missing" : "not_synced" }];
       }));
-      return { date, in_progress: date === dates.today, ...measurements };
+      return { date, in_progress: date === dates.today, synced_at: row?.synced_at ?? null, ...measurements };
     });
-    return toolResult(id, { time_zone: timeZone, source: "Google Health v4 wearable rollups",
-      retrieved_at: new Date().toISOString(), days });
+    return toolResult(id, { time_zone: timeZone, source: "Synced Google Health v4 wearable rollups", days });
+  } catch {
+    return toolError(id, "DATASTORE_UNAVAILABLE", "The Fitbit datastore could not be read.");
+  }
+}
+
+function privateJson(data, status = 200) {
+  return Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
+}
+
+async function syncDailyActivity(request, env, origin, caller) {
+  if (!caller || caller !== env?.MYFITCOACH_OWNER_USER_ID || request.headers.get("Origin") !== origin) {
+    return privateJson({ code: "FORBIDDEN" }, 403);
+  }
+  if (!canSync(env)) return privateJson({ code: "SYNC_UNAVAILABLE" }, 503);
+
+  const now = new Date();
+  const { end, today } = activityRange({}, now);
+  const dates = { start: end - 30 * dayMs, end, today, days: 31 };
+  try {
+    const token = await accessToken(env);
+    const values = await Promise.all(activityMetrics.map((metric) => dailyMetric(token, metric, dates)));
+    const statement = env.DB.prepare(`
+      INSERT INTO daily_activity
+        (owner_id, day, steps, distance_km, total_calories_kcal, synced_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (owner_id, day) DO UPDATE SET
+        steps = excluded.steps,
+        distance_km = excluded.distance_km,
+        total_calories_kcal = excluded.total_calories_kcal,
+        synced_at = excluded.synced_at
+      WHERE excluded.synced_at >= daily_activity.synced_at
+    `);
+    const statements = Array.from({ length: dates.days }, (_, index) => {
+      const day = isoDay(dates.start + index * dayMs);
+      return statement.bind(env.MYFITCOACH_OWNER_USER_ID, day,
+        ...values.map((metric) => metric.get(day) ?? null), now.toISOString());
+    });
+    await env.DB.batch(statements);
+    return privateJson({ status: "synced", through: dates.today, synced_at: now.toISOString(), days: dates.days });
   } catch (error) {
     if (error instanceof GoogleHealthError &&
         (error.status === 401 || (error.stage === "token" && error.status === 400))) {
-      return toolError(id, "GOOGLE_REAUTH_REQUIRED", "Reconnect the Google Health account.");
+      return privateJson({ code: "GOOGLE_REAUTH_REQUIRED" }, 502);
     }
     if (error instanceof GoogleHealthError && error.status === 403) {
-      return toolError(id, "GOOGLE_HEALTH_ACCESS_DENIED", "Google Health denied access. Check the API and the granted read scope.");
+      return privateJson({ code: "GOOGLE_HEALTH_ACCESS_DENIED" }, 502);
     }
     if (error instanceof GoogleHealthError && error.status === 429) {
-      return toolError(id, "GOOGLE_RATE_LIMITED", "Google Health is rate-limiting requests. Try again later.");
+      return privateJson({ code: "GOOGLE_RATE_LIMITED" }, 503);
     }
-    return toolError(id, "GOOGLE_HEALTH_UNAVAILABLE", "Google Health did not return a usable response.");
+    return privateJson({ code: "SYNC_FAILED" }, 502);
   }
 }
 
 export default {
   async fetch(request, env) {
-    const { pathname } = new URL(request.url);
+    const { pathname, origin } = new URL(request.url);
+    const caller = request.headers.get("oai-authenticated-user-id");
+    if (pathname === "/admin/sync" && request.method === "POST") {
+      return syncDailyActivity(request, env, origin, caller);
+    }
+    if (pathname === "/admin/identity" && request.method === "GET" && caller) {
+      return privateJson({ site_user_id: caller });
+    }
     if (pathname === "/" && request.method === "GET") {
+      if (canSync(env) && caller === env.MYFITCOACH_OWNER_USER_ID) {
+        return new Response(`<!doctype html><html lang="en"><meta charset="utf-8">
+          <title>MyFitCoach</title><h1>MyFitCoach</h1>
+          <form method="post" action="/admin/sync"><button>Sync Fitbit activity</button></form>
+          </html>`, {
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'",
+          },
+        });
+      }
       return new Response("MyFitCoach is running a synthetic connection test.", {
         headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
       });
@@ -258,7 +322,6 @@ export default {
         return rpcResponse(id, { result: { tools: liveConfigured(env) ? [mockTool, activityTool] : [mockTool] } });
       case "tools/call":
         // The owner-private Sites gateway authenticates the caller and supplies this header.
-        const caller = request.headers.get("oai-authenticated-user-id");
         if (!caller) {
           return new Response(null, { status: 403 });
         }

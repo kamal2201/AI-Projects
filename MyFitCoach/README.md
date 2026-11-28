@@ -46,9 +46,11 @@ The Personal-mode Web client passed the local check. Google issued and refreshed
 
 ## Hosted daily activity
 
-The Worker includes a read-only `get_daily_activity` tool for wearable steps, distance, and total calories. It defaults to the last seven days in Asia/Kolkata and accepts inclusive ranges of up to 31 days. Google Health supplies the daily aggregates and the tool identifies missing readings separately from recorded zeros.
+The Worker includes a read-only `get_daily_activity` tool for wearable steps, distance, and total calories. It reads saved daily rollups from a private Sites D1 database. It defaults to the last seven days in Asia/Kolkata and accepts inclusive ranges of up to 31 days. Results include the last successful sync per day and distinguish missing readings, recorded zeros, and dates that have never synced.
 
-The default deployment exposes the synthetic tool. The live tool requires `MYFITCOACH_LIVE_GOOGLE_HEALTH=true`, the Site owner's authenticated ID in `MYFITCOACH_OWNER_USER_ID`, and `GOOGLE_HEALTH_CLIENT_ID`, `GOOGLE_HEALTH_CLIENT_SECRET`, and `GOOGLE_HEALTH_REFRESH_TOKEN` in private runtime secrets. Complete the live integration checks below before provisioning the live deployment.
+Keep the Site audience owner-private. After deployment, open `/admin/identity` on the signed-in Site to get its authenticated owner ID. Set it as `MYFITCOACH_OWNER_USER_ID` and set `MYFITCOACH_LIVE_GOOGLE_HEALTH=true` to expose the live read tool. The default deployment exposes the synthetic tool.
+
+Configure `GOOGLE_HEALTH_CLIENT_ID`, `GOOGLE_HEALTH_CLIENT_SECRET`, and `GOOGLE_HEALTH_REFRESH_TOKEN` in private runtime secrets to enable sync. Visit the Site homepage as the owner and select **Sync Fitbit activity**. The sync fetches and reconciles 31 days of Google daily summaries and updates existing rows atomically. The ChatGPT tool reads the database without calling Google. If a sync fails, the prior successful data remains available. Automatic sync is pending a check of Sites' unattended access.
 
 The deployed Worker runs on ChatGPT Sites, so a Mac is needed only for the local setup test. Regular ChatGPT web is verified with the synthetic tool. Mobile app availability still needs an account test.
 
@@ -66,7 +68,7 @@ Report access and measurement availability for each data type. Surface irregular
 
 ## Live integration gates
 
-- Verify that the Google Health read-only sync guidance permits on-demand reconciled reads without a datastore. Confirm that the planned transfers to ChatGPT and approved summaries to Notion satisfy Google's Limited Use requirements, including any applicable security assessment.
+- Use the private datastore for reconciled daily rollups. Confirm the usage disclosures, owner consent, and processing controls for selected summaries shared with ChatGPT or Notion under Google's Limited Use requirements.
 - Verify Personal-mode OAuth using the Google account linked to the wearable. Check the granted read-only scopes and offline refresh without displaying live records. Confirm quotas and the additional monthly cost.
 - Fitbit Air is the target device. Google lists API support for steps, sleep, heart rate, daily HRV, resting heart rate, exercise, and VO₂ max. Actual availability depends on what has synced to the owner's Google Health account. Proceed to live integration after the required account, privacy, access, and cost checks pass.
 
