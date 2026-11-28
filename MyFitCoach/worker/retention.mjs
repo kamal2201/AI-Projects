@@ -22,5 +22,6 @@ export async function pruneExpired(db, owner, now = new Date()) {
   ]);
   const deleted = Object.fromEntries(["activity_days", "metric_days", "meal_drafts"]
     .map((name, index) => [name, results[index].meta.changes]));
-  return { retained_from, deleted };
+  const size = results.at(-1).meta.size_after;
+  return { retained_from, deleted, database_bytes: Number.isFinite(size) ? size : null };
 }

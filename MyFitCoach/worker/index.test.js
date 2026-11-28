@@ -70,7 +70,12 @@ function sqliteD1(t) {
     async batch(statements) {
       database.exec("BEGIN");
       try {
-        const results = statements.map((statement) => ({ meta: { changes: statement.run().changes } }));
+        const results = statements.map((statement) => {
+          const { changes } = statement.run();
+          const { page_count } = database.prepare("PRAGMA page_count").get();
+          const { page_size } = database.prepare("PRAGMA page_size").get();
+          return { meta: { changes, size_after: page_count * page_size } };
+        });
         database.exec("COMMIT");
         return results;
       } catch (error) {
@@ -301,9 +306,10 @@ test("prunes days older than 90 Kolkata calendar dates for the Site owner", asyn
   assert.equal((await cleanup({})).status, 403);
   assert.equal((await cleanup({ "x-myfitcoach-maintenance": "retention", Origin: "https://other.test" })).status, 403);
   const response = await cleanup({ "x-myfitcoach-maintenance": "retention" });
-  assert.deepEqual(await response.json(), {
-    retained_from: cutoff, deleted: { activity_days: 1, metric_days: 1, meal_drafts: 1 },
-  });
+  const { retained_from, deleted, database_bytes } = await response.json();
+  assert.equal(retained_from, cutoff);
+  assert.deepEqual(deleted, { activity_days: 1, metric_days: 1, meal_drafts: 1 });
+  assert.ok(database_bytes > 0);
   for (const table of ["daily_activity", "daily_health_metrics", "meal_drafts"]) {
     const count = env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table}`).bind().first();
     assert.equal(count.n, 2);

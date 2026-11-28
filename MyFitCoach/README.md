@@ -80,6 +80,12 @@ Ask ChatGPT to estimate the foods and portions from your photo or description an
 
 The private Site datastore retains the most recent 90 calendar days in Asia/Kolkata, including today. Cleanup removes older activity rows, metric samples, and meal drafts by meal date. The read tools exclude expired rows even before cleanup runs. Google Health measurements and Notion records follow their own retention rules. The sync button also runs Site cleanup after a successful sync.
 
+## Hosting usage
+
+The owner-private Site uses one D1 database, the default Sites hostname, and no file storage. Photos stay in ChatGPT. Sync and cleanup results report `database_bytes` from D1 metadata, without including any measurements. The hourly job updates existing rows for the latest three calendar days. Older rows expire under the 90-day rule.
+
+At the [published Plus hosting rates](https://learn.chatgpt.com/docs/sites/usage-and-cost), 64 MiB of storage and 10,000 monthly Site requests would use about 36 of the 125 monthly credits, including the database Site's 25-credit base fee. This is a planning example. Check account-wide Sites usage for actual metering. Scheduled ChatGPT tasks also use the plan's separate task allowance.
+
 ## Fitbit Air coverage
 
 The integration will account for all 23 Google Health v4 data types listed for Fitbit Air. Availability depends on account grants, the API's supported operations, and actual recorded values.
