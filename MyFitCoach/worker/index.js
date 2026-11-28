@@ -2,7 +2,9 @@ import {
   collectMetric, compactMetric, extraActivityTypes, fitbitAirTypes,
   grantedScopes, healthSummaryTypes, metricSpecs, metricTools,
 } from "./fitness-metrics.mjs";
-import { claimMeal, confirmMealTool, finishMeal, googleMeal, mealTool, prepareMeal, readMeal } from "./meal-logging.mjs";
+import {
+  claimMeal, confirmMealTool, findSavedMeal, finishMeal, googleMeal, mealTool, prepareMeal, readMeal,
+} from "./meal-logging.mjs";
 import { localDate, pruneExpired, retentionStart } from "./retention.mjs";
 
 const protocolVersion = "2026-07-28";
@@ -79,8 +81,8 @@ function toolResult(id, data) {
   });
 }
 
-function toolError(id, code, message) {
-  const data = { code, message };
+function toolError(id, code, message, details) {
+  const data = { code, message, ...(details && { details }) };
   return rpcResponse(id, {
     result: {
       isError: true,
@@ -88,6 +90,27 @@ function toolError(id, code, message) {
       structuredContent: data,
     },
   });
+}
+
+function safeGoogleWriteError(status, error) {
+  const codePattern = /^[A-Z][A-Z_0-9]{1,90}$/;
+  const fieldPattern = /^[a-zA-Z_][a-zA-Z_.0-9\[\]]{0,119}$/;
+  const source = Array.isArray(error?.details) ? error.details : [];
+  const reasons = source.flatMap((detail) => codePattern.test(detail.reason ?? "") ? [detail.reason] : []);
+  const fields = source.flatMap((detail) => Array.isArray(detail.fieldViolations) ? detail.fieldViolations
+    .map((violation) => violation.field).filter((field) => fieldPattern.test(field ?? "")) : []);
+  const message = typeof error?.message === "string" ? error.message
+    .replace(/["'\x60][^"'\x60]*["'\x60]/g, "[redacted]")
+    .replace(/(?:https?:\/\/|Bearer\s+|ya29\.|GOCSPX-|1\/\/)[^\s,;]+/gi, "[redacted]")
+    .replace(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/g, "[redacted]")
+    .replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 240) : undefined;
+  return {
+    http_status: status || null,
+    google_status: codePattern.test(error?.status ?? "") ? error.status : null,
+    reasons: [...new Set(reasons)].slice(0, 5),
+    fields: [...new Set(fields)].slice(0, 8),
+    ...(message && { provider_message: message }),
+  };
 }
 
 function isoDay(timestamp) {
@@ -141,6 +164,12 @@ async function googleJson(url, options, stage, retry = true) {
       await response.body?.cancel();
       await new Promise((resolve) => setTimeout(resolve, delay));
       continue;
+    }
+    if (stage === "nutrition-log" && !retry) {
+      const body = await response.json().catch(() => null);
+      throw Object.assign(new GoogleHealthError(response.status, stage), {
+        diagnostic: safeGoogleWriteError(response.status, body?.error),
+      });
     }
     await response.body?.cancel();
     throw new GoogleHealthError(response.status, stage);
@@ -232,9 +261,11 @@ function mealSaved(id, draftId, record) {
 
 function mealStatus(id, draftId, draft) {
   if (draft.state === "saved" && draft.record) return mealSaved(id, draftId, draft.record);
-  if (draft.state === "failed") return toolError(id, "MEAL_WRITE_FAILED", "Google Health rejected this meal.");
+  if (draft.state === "failed") {
+    return toolError(id, "MEAL_WRITE_FAILED", "Google Health rejected this meal.", draft.error);
+  }
   if (draft.state === "writing") return toolError(id, "MEAL_WRITE_IN_PROGRESS", "This meal is already being saved.");
-  return toolError(id, "MEAL_STATUS_UNCERTAIN", "Check the meal in Google Health before attempting another save.");
+  return toolError(id, "MEAL_STATUS_UNCERTAIN", "Check the meal in Google Health before attempting another save.", draft.error);
 }
 
 async function confirmMeal(id, env, caller, args) {
@@ -250,7 +281,8 @@ async function confirmMeal(id, env, caller, args) {
   if (localDate(new Date(draft.meal.consumed_at)) < retentionStart()) {
     return toolError(id, "MEAL_DRAFT_EXPIRED", "This meal is outside the 90-day Site retention window.");
   }
-  if (draft.state !== "draft") return mealStatus(id, draftId, draft);
+  const retryRejected = draft.state === "failed" && args.retry_rejected === true;
+  if (draft.state !== "draft" && !retryRejected) return mealStatus(id, draftId, draft);
   let grant;
   try {
     grant = await accessToken(env);
@@ -260,10 +292,25 @@ async function confirmMeal(id, env, caller, args) {
   if (!grant.scopes.has("nutrition.writeonly")) {
     return toolError(id, "NUTRITION_WRITE_SCOPE_REQUIRED", "Google Health needs permission to write meal logs.");
   }
-  const meal = await claimMeal(env.DB, caller, draftId);
+  let existingRecord;
+  if (retryRejected) {
+    if (!grant.scopes.has("nutrition.readonly")) {
+      return toolError(id, "NUTRITION_READ_SCOPE_REQUIRED", "Google Health read access is required to check the rejected meal before retrying.");
+    }
+    try {
+      existingRecord = await findSavedMeal(draft.meal, grant.token, googleJson);
+    } catch {
+      return toolError(id, "MEAL_DUPLICATE_CHECK_FAILED", "Google Health could not verify whether the previous attempt was saved.");
+    }
+  }
+  const meal = await claimMeal(env.DB, caller, draftId, draft.state);
   if (!meal) {
     const current = await readMeal(env.DB, caller, draftId);
     return mealStatus(id, draftId, current ?? { state: "uncertain" });
+  }
+  if (existingRecord) {
+    await finishMeal(env.DB, caller, draftId, "saved", existingRecord);
+    return mealSaved(id, draftId, existingRecord);
   }
   let record;
   try {
@@ -275,10 +322,16 @@ async function confirmMeal(id, env, caller, args) {
     if (operation.done && !operation.error && typeof operation.response?.name === "string") {
       record = operation.response.name;
     }
+    if (operation.done && operation.error) {
+      const diagnostic = safeGoogleWriteError(200, operation.error);
+      await finishMeal(env.DB, caller, draftId, "failed", null, diagnostic);
+      return mealStatus(id, draftId, { state: "failed", error: diagnostic });
+    }
   } catch (error) {
-    const state = error.status >= 400 && error.status < 500 ? "failed" : "uncertain";
-    await finishMeal(env.DB, caller, draftId, state);
-    return mealStatus(id, draftId, { state });
+    const state = error.status >= 400 && error.status < 500 && ![408, 409].includes(error.status) ? "failed" : "uncertain";
+    const diagnostic = error.diagnostic ?? safeGoogleWriteError(error.status);
+    await finishMeal(env.DB, caller, draftId, state, null, diagnostic);
+    return mealStatus(id, draftId, { state, error: diagnostic });
   }
   await finishMeal(env.DB, caller, draftId, record ? "saved" : "uncertain", record);
   return mealStatus(id, draftId, record ? { state: "saved", record } : { state: "uncertain" });

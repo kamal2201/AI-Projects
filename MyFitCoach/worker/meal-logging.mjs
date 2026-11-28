@@ -25,13 +25,14 @@ export const mealTool = {
 
 export const confirmMealTool = {
   name: "confirm_meal_log",
-  description: "Save the exact meal draft to Google Health only after the owner explicitly confirms it in chat. Use the draft ID from prepare_meal_log. If the user requests changes, prepare a new draft and ask for confirmation of the revised values.",
+  description: "Save the exact meal draft to Google Health after the owner explicitly confirms it. Use the draft ID from prepare_meal_log. Set retry_rejected only if the user explicitly requests another attempt on a rejected draft. Prepare and confirm a revised draft when the values change.",
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   inputSchema: {
     type: "object",
     properties: {
       draft_id: { type: "string", format: "uuid" },
       confirmed: { type: "boolean", const: true, description: "Set true only after the user approves this draft in chat." },
+      retry_rejected: { type: "boolean", description: "Allow a retry after a confirmed rejection and a live duplicate check." },
     },
     required: ["draft_id", "confirmed"],
     additionalProperties: false,
@@ -80,27 +81,29 @@ export async function prepareMeal(db, owner, input) {
 
 export async function readMeal(db, owner, id) {
   const draft = await db.prepare(`
-    SELECT state, payload, google_record_name FROM meal_drafts WHERE owner_id = ? AND id = ?
+    SELECT state, payload, google_record_name, google_write_error FROM meal_drafts WHERE owner_id = ? AND id = ?
   `).bind(owner, id).first();
   return draft && {
     state: draft.state,
     meal: JSON.parse(draft.payload),
     record: draft.google_record_name,
+    error: draft.google_write_error ? JSON.parse(draft.google_write_error) : null,
   };
 }
 
-export async function claimMeal(db, owner, id) {
+export async function claimMeal(db, owner, id, previousState) {
   const draft = await db.prepare(`
-    UPDATE meal_drafts SET state = 'writing' WHERE owner_id = ? AND id = ? AND state = 'draft'
+    UPDATE meal_drafts SET state = 'writing' WHERE owner_id = ? AND id = ? AND state = ?
     RETURNING payload
-  `).bind(owner, id).first();
+  `).bind(owner, id, previousState).first();
   return draft && JSON.parse(draft.payload);
 }
 
-export async function finishMeal(db, owner, id, state, record = null) {
+export async function finishMeal(db, owner, id, state, record = null, error = null) {
   return db.prepare(`
-    UPDATE meal_drafts SET state = ?, google_record_name = ? WHERE owner_id = ? AND id = ? AND state = 'writing'
-  `).bind(state, record, owner, id).run();
+    UPDATE meal_drafts SET state = ?, google_record_name = ?, google_write_error = ?
+    WHERE owner_id = ? AND id = ? AND state = 'writing'
+  `).bind(state, record, error ? JSON.stringify(error) : null, owner, id).run();
 }
 
 export function googleMeal(meal) {
@@ -114,9 +117,40 @@ export function googleMeal(meal) {
     foodDisplayName: meal.estimated ? `Estimated: ${meal.food_and_portion}` : meal.food_and_portion,
     mealType: meal.meal_type,
     energy: { kcal: meal.calories_kcal },
+    energyFromFat: { kcal: meal.fat_g * 9 },
     totalCarbohydrate: { grams: meal.carbohydrate_g },
     totalFat: { grams: meal.fat_g },
     nutrients: [{ nutrient: "PROTEIN", quantity: { grams: meal.protein_g } }],
     serving: { amount: 1 },
   } };
+}
+
+export async function findSavedMeal(meal, token, googleJson) {
+  const target = Date.parse(meal.consumed_at);
+  const offset = meal.utc_offset_seconds * 1000;
+  const from = new Date(target + offset - 60_000).toISOString().slice(0, 19);
+  const until = new Date(target + offset + 60_000).toISOString().slice(0, 19);
+  const name = googleMeal(meal).nutritionLog.foodDisplayName;
+  const url = new URL("https://health.googleapis.com/v4/users/me/dataTypes/nutrition-log/dataPoints");
+  url.searchParams.set("filter", `nutrition_log.interval.civil_start_time >= "${from}" AND nutrition_log.interval.civil_start_time < "${until}"`);
+  const seen = new Set();
+  for (;;) {
+    const response = await googleJson(String(url), {
+      headers: { Authorization: `Bearer ${token}` },
+    }, "meal-duplicate-check");
+    if (response.dataPoints !== undefined && !Array.isArray(response.dataPoints)) {
+      throw new Error("Invalid nutrition response");
+    }
+    for (const point of response.dataPoints ?? []) {
+      const existing = point.nutritionLog;
+      if (existing?.foodDisplayName === name && existing.mealType === meal.meal_type &&
+          Math.abs(Date.parse(existing.interval?.startTime) - target) < 60_000 &&
+          existing.energy?.kcal === meal.calories_kcal && typeof point.name === "string") return point.name;
+    }
+    const pageToken = response.nextPageToken;
+    if (!pageToken) return null;
+    if (seen.has(pageToken) || seen.size >= 7) throw new Error("Incomplete nutrition pagination");
+    seen.add(pageToken);
+    url.searchParams.set("pageToken", pageToken);
+  }
 }

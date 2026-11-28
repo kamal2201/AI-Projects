@@ -33,7 +33,8 @@ const liveEnv = {
   DB: {},
 };
 const origin = "https://example.test";
-const migrations = ["0000_daily_activity", "0001_health_metrics", "0002_meal_drafts", "0003_sync_lease"].map((name) =>
+const migrations = ["0000_daily_activity", "0001_health_metrics", "0002_meal_drafts", "0003_sync_lease",
+  "0004_meal_write_error"].map((name) =>
   readFileSync(new URL(`../drizzle/${name}.sql`, import.meta.url), "utf8"));
 
 function sqliteD1(t) {
@@ -252,6 +253,7 @@ test("prepares and confirms a photo-estimated meal through MCP with a single Goo
     assert.equal(nutritionLog.foodDisplayName, "Estimated: Dal and rice <one plate>");
     assert.equal(nutritionLog.interval.startUtcOffset, "19800s");
     assert.deepEqual(nutritionLog.energy, { kcal: 460 });
+    assert.deepEqual(nutritionLog.energyFromFat, { kcal: 90 });
     return Response.json({ done: true, response: { name: "users/test/dataTypes/nutrition-log/dataPoints/321" } });
   });
   const prepared = await (await call("tools/call", params, true, env)).json();
@@ -305,6 +307,60 @@ test("locks an uncertain meal write and avoids retrying it", async (t) => {
     assert.equal(result.result.structuredContent.code, "MEAL_STATUS_UNCERTAIN");
   }
   assert.equal(fetch.mock.callCount(), 2);
+});
+
+test("keeps sanitized Google validation details and checks for duplicates before an explicit retry", async (t) => {
+  const env = { ...liveEnv, DB: sqliteD1(t), MYFITCOACH_NUTRITION_WRITES: "true" };
+  const meal = sampleMeal();
+  const prepared = await (await call("tools/call", {
+    name: "prepare_meal_log", arguments: meal,
+  }, true, env)).json();
+  const draftId = prepared.result.structuredContent.draft_id;
+  const storedName = "users/test/dataTypes/nutrition-log/dataPoints/321";
+  let duplicate = false;
+  let writes = 0;
+  let checks = 0;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url.includes("oauth2.googleapis.com")) {
+      const prefix = "https://www.googleapis.com/auth/googlehealth.";
+      return Response.json({ access_token: "fixture-access",
+        scope: `${prefix}nutrition.readonly ${prefix}nutrition.writeonly` });
+    }
+    if (options.method !== "POST") {
+      checks += 1;
+      const filter = new URL(url).searchParams.get("filter");
+      assert.match(filter, /T12:14:00.*T12:16:00/);
+      return Response.json({ dataPoints: duplicate ? [{
+        name: storedName,
+        nutritionLog: { foodDisplayName: `Estimated: ${meal.food_and_portion}`,
+          mealType: meal.meal_type, energy: { kcal: meal.calories_kcal },
+          interval: { startTime: meal.consumed_at } },
+      }] : [] });
+    }
+    writes += 1;
+    return Response.json({ error: {
+      status: "INVALID_ARGUMENT", message: "Invalid field for person@example.com with Bearer private-token",
+      details: [{ reason: "BAD_FIELD", fieldViolations: [{ field: "nutrition_log.energy_from_fat" }] }],
+    } }, { status: 400 });
+  });
+  const confirm = (retry_rejected = false) => call("tools/call", {
+    name: "confirm_meal_log", arguments: { draft_id: draftId, confirmed: true, retry_rejected },
+  }, true, env);
+  const failed = await (await confirm()).json();
+  assert.equal(failed.result.structuredContent.details.http_status, 400);
+  assert.deepEqual(failed.result.structuredContent.details.fields, ["nutrition_log.energy_from_fat"]);
+  assert.doesNotMatch(JSON.stringify(failed), /private-token|person@example\.com/);
+  assert.deepEqual((await (await confirm()).json()).result.structuredContent, failed.result.structuredContent);
+  assert.equal(writes, 1);
+  assert.equal(checks, 0);
+  assert.equal((await (await confirm(true)).json()).result.structuredContent.code, "MEAL_WRITE_FAILED");
+  assert.equal(writes, 2);
+  assert.equal(checks, 1);
+  duplicate = true;
+  const recovered = await (await confirm(true)).json();
+  assert.equal(recovered.result.structuredContent.google_health_record_id, "321");
+  assert.equal(writes, 2);
+  assert.equal(checks, 2);
 });
 
 test("prunes days older than 90 Kolkata calendar dates for the Site owner", async (t) => {
