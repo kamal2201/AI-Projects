@@ -3,7 +3,7 @@ import {
   grantedScopes, healthSummaryTypes, metricSpecs, metricTools,
 } from "./fitness-metrics.mjs";
 import {
-  claimMeal, confirmMealTool, findSavedMeal, finishMeal, googleMeal, mealTool, prepareMeal, readMeal,
+  claimMeal, confirmMealTool, findSavedMeal, findServingUnit, finishMeal, googleMeal, mealTool, prepareMeal, readMeal,
 } from "./meal-logging.mjs";
 import { localDate, pruneExpired, retentionStart } from "./retention.mjs";
 
@@ -303,6 +303,14 @@ async function confirmMeal(id, env, caller, args) {
       return toolError(id, "MEAL_DUPLICATE_CHECK_FAILED", "Google Health could not verify whether the previous attempt was saved.");
     }
   }
+  let servingUnit;
+  if (!existingRecord && grant.scopes.has("nutrition.readonly")) {
+    try {
+      servingUnit = await findServingUnit(grant.token, googleJson);
+    } catch {
+      return toolError(id, "MEAL_SERVING_LOOKUP_FAILED", "Google Health could not look up a serving unit. Try again later.");
+    }
+  }
   const meal = await claimMeal(env.DB, caller, draftId, draft.state);
   if (!meal) {
     const current = await readMeal(env.DB, caller, draftId);
@@ -317,7 +325,7 @@ async function confirmMeal(id, env, caller, args) {
     const operation = await googleJson("https://health.googleapis.com/v4/users/me/dataTypes/nutrition-log/dataPoints", {
       method: "POST",
       headers: { Authorization: `Bearer ${grant.token}`, "Content-Type": "application/json" },
-      body: JSON.stringify(googleMeal(meal)),
+      body: JSON.stringify(googleMeal(meal, servingUnit)),
     }, "nutrition-log", false);
     if (operation.done && !operation.error && typeof operation.response?.name === "string") {
       record = operation.response.name;

@@ -16,6 +16,8 @@ Try asking:
 
 For meals, ChatGPT shows the proposed food, portion, meal time, calories, and macros. Confirm the draft in that chat to save it to Google Health. ChatGPT may also show an in-chat action approval. The Site receives the approved values and the estimate label. The photo stays in ChatGPT. Treat custom food entries as final after confirmation. Google does not support editing their nutrition fields. [Google Health nutrition guide](https://developers.google.com/health/data-types/nutrition) · [ChatGPT app approvals](https://help.openai.com/en/articles/20001495-managing-app-permissions-in-chatgpt)
 
+The writer resolves a serving unit from Google Health's measurement catalog before sending an explicit serving amount. [Google Health serving fields](https://developers.google.com/health/reference/rest/v4/users.dataTypes.dataPoints#serving)
+
 ## How the data flows
 
 ```mermaid

@@ -243,9 +243,15 @@ function sampleMeal() {
 test("prepares and confirms a photo-estimated meal through MCP with a single Google write", async (t) => {
   const env = { ...liveEnv, DB: sqliteD1(t), MYFITCOACH_NUTRITION_WRITES: "true" };
   const params = { name: "prepare_meal_log", arguments: sampleMeal() };
+  const servingUnit = "users/me/dataTypes/food-measurement-unit/dataPoints/304";
   const fetch = t.mock.method(globalThis, "fetch", async (url, options) => {
     if (url === "https://oauth2.googleapis.com/token") {
-      return Response.json({ access_token: "fixture-access", scope: "https://www.googleapis.com/auth/googlehealth.nutrition.writeonly" });
+      const prefix = "https://www.googleapis.com/auth/googlehealth.";
+      return Response.json({ access_token: "fixture-access",
+        scope: `${prefix}nutrition.readonly ${prefix}nutrition.writeonly` });
+    }
+    if (url.includes("/food-measurement-unit/")) {
+      return Response.json({ dataPoints: [{ name: servingUnit, foodMeasurementUnit: { displayName: "Serving" } }] });
     }
     assert.equal(url, "https://health.googleapis.com/v4/users/me/dataTypes/nutrition-log/dataPoints");
     assert.equal(options.headers.Authorization, "Bearer fixture-access");
@@ -254,6 +260,7 @@ test("prepares and confirms a photo-estimated meal through MCP with a single Goo
     assert.equal(nutritionLog.interval.startUtcOffset, "19800s");
     assert.deepEqual(nutritionLog.energy, { kcal: 460 });
     assert.deepEqual(nutritionLog.energyFromFat, { kcal: 90 });
+    assert.deepEqual(nutritionLog.serving, { amount: 1, foodMeasurementUnit: servingUnit });
     return Response.json({ done: true, response: { name: "users/test/dataTypes/nutrition-log/dataPoints/321" } });
   });
   const prepared = await (await call("tools/call", params, true, env)).json();
@@ -285,7 +292,7 @@ test("prepares and confirms a photo-estimated meal through MCP with a single Goo
   });
   const again = await (await confirm()).json();
   assert.deepEqual(again.result.structuredContent, saved.result.structuredContent);
-  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(fetch.mock.callCount(), 3);
 });
 
 test("locks an uncertain meal write and avoids retrying it", async (t) => {
@@ -326,6 +333,7 @@ test("keeps sanitized Google validation details and checks for duplicates before
       return Response.json({ access_token: "fixture-access",
         scope: `${prefix}nutrition.readonly ${prefix}nutrition.writeonly` });
     }
+    if (url.includes("/food-measurement-unit/")) return Response.json({ dataPoints: [] });
     if (options.method !== "POST") {
       checks += 1;
       const filter = new URL(url).searchParams.get("filter");

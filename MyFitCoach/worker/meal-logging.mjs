@@ -106,7 +106,7 @@ export async function finishMeal(db, owner, id, state, record = null, error = nu
   `).bind(state, record, error ? JSON.stringify(error) : null, owner, id).run();
 }
 
-export function googleMeal(meal) {
+export function googleMeal(meal, foodMeasurementUnit) {
   const start = new Date(meal.consumed_at);
   const offset = `${meal.utc_offset_seconds}s`;
   return { nutritionLog: {
@@ -121,8 +121,34 @@ export function googleMeal(meal) {
     totalCarbohydrate: { grams: meal.carbohydrate_g },
     totalFat: { grams: meal.fat_g },
     nutrients: [{ nutrient: "PROTEIN", quantity: { grams: meal.protein_g } }],
-    serving: { amount: 1 },
+    ...(foodMeasurementUnit && { serving: { amount: 1, foodMeasurementUnit } }),
   } };
+}
+
+export async function findServingUnit(token, googleJson) {
+  const url = new URL("https://health.googleapis.com/v4/users/me/dataTypes/food-measurement-unit/dataPoints");
+  const units = new Map();
+  const pageTokens = new Set();
+  for (;;) {
+    const response = await googleJson(String(url), {
+      headers: { Authorization: `Bearer ${token}`, "Accept-Language": "en" },
+    }, "food-measurement-unit");
+    for (const point of response.dataPoints ?? []) {
+      const name = point.foodMeasurementUnit?.displayName?.trim().toLowerCase();
+      const resource = point.name;
+      if (name && typeof resource === "string" &&
+          /^users\/[^/]+\/dataTypes\/food-measurement-unit\/dataPoints\/[^/]+$/.test(resource)) {
+        units.set(name, resource);
+      }
+    }
+    if (units.has("serving")) return units.get("serving");
+    const pageToken = response.nextPageToken;
+    if (!pageToken || pageTokens.has(pageToken) || pageTokens.size >= 7) {
+      return units.get("portion") ?? units.get("meal") ?? null;
+    }
+    pageTokens.add(pageToken);
+    url.searchParams.set("pageToken", pageToken);
+  }
 }
 
 export async function findSavedMeal(meal, token, googleJson) {
