@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import worker from "./index.js";
+import { localDate, retentionStart } from "./retention.mjs";
 
 function call(method, params, authenticated = false, env) {
   const headers = { "Content-Type": "application/json" };
@@ -68,8 +69,9 @@ function sqliteD1(t) {
     async batch(statements) {
       database.exec("BEGIN");
       try {
-        for (const statement of statements) statement.run();
+        const results = statements.map((statement) => ({ meta: { changes: statement.run().changes } }));
         database.exec("COMMIT");
+        return results;
       } catch (error) {
         database.exec("ROLLBACK");
         throw error;
@@ -237,7 +239,8 @@ test("prepares a photo-estimated meal and writes it once only after owner review
   const params = {
     name: "prepare_meal_log",
     arguments: {
-      food_and_portion: "Dal and rice <one plate>", consumed_at: "2025-01-01T12:15:00+05:30",
+      food_and_portion: "Dal and rice <one plate>",
+      consumed_at: `${localDate(new Date(Date.now() - 86_400_000))}T12:15:00+05:30`,
       meal_type: "LUNCH", estimated: true, calories_kcal: 460, protein_g: 18,
       carbohydrate_g: 70, fat_g: 10,
     },
@@ -271,4 +274,39 @@ test("prepares a photo-estimated meal and writes it once only after owner review
   assert.deepEqual(await (await confirm()).json(), { status: "saved" });
   assert.equal((await confirm()).status, 409);
   assert.equal(fetch.mock.callCount(), 2);
+});
+
+test("prunes days older than 90 Kolkata calendar dates for the Site owner", async (t) => {
+  assert.equal(retentionStart(new Date("2026-11-27T18:29:59Z")), "2026-08-30");
+  assert.equal(retentionStart(new Date("2026-11-27T18:30:00Z")), "2026-08-31");
+  const env = { ...liveEnv, DB: sqliteD1(t) };
+  const cutoff = retentionStart();
+  const expired = new Date(Date.parse(cutoff) - 86_400_000).toISOString().slice(0, 10);
+  for (const [owner, day] of [["test-owner", expired], ["test-owner", cutoff], ["other-user", expired]]) {
+    env.DB.prepare("INSERT INTO daily_activity (owner_id, day, synced_at) VALUES (?, ?, ?)").bind(owner, day, day).run();
+    env.DB.prepare(`INSERT INTO daily_health_metrics (owner_id, metric, day, state, payload, synced_at)
+      VALUES (?, 'exercise', ?, 'synced', '[]', ?)`).bind(owner, day, day).run();
+    env.DB.prepare(`INSERT INTO meal_drafts (owner_id, id, fingerprint, payload, created_at)
+      VALUES (?, ?, ?, ?, ?)`).bind(owner, day, day, JSON.stringify({ consumed_at: `${day}T10:00:00Z` }), day).run();
+  }
+
+  const oldDate = { start_date: expired, end_date: expired };
+  const read = await (await call("tools/call", { ...activityCall, arguments: oldDate }, true, env)).json();
+  assert.equal(read.result.structuredContent.days[0].steps.status, "outside_retention");
+
+  const cleanup = (headers) => worker.fetch(new Request(`${origin}/admin/retention`, {
+    method: "POST", headers,
+  }), env);
+  assert.equal((await cleanup({})).status, 403);
+  assert.equal((await cleanup({ "x-myfitcoach-maintenance": "retention", Origin: "https://other.test" })).status, 403);
+  const response = await cleanup({ "x-myfitcoach-maintenance": "retention" });
+  assert.deepEqual(await response.json(), {
+    retained_from: cutoff, deleted: { activity_days: 1, metric_days: 1, meal_drafts: 1 },
+  });
+  for (const table of ["daily_activity", "daily_health_metrics", "meal_drafts"]) {
+    const count = env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table}`).bind().first();
+    assert.equal(count.n, 2);
+  }
+  const rerun = await cleanup({ "x-myfitcoach-maintenance": "retention" });
+  assert.deepEqual((await rerun.json()).deleted, { activity_days: 0, metric_days: 0, meal_drafts: 0 });
 });

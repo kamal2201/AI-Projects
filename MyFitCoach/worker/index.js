@@ -3,6 +3,7 @@ import {
   grantedScopes, healthSummaryTypes, metricSpecs, metricTools,
 } from "./fitness-metrics.mjs";
 import { claimMeal, finishMeal, googleMeal, mealTool, prepareMeal, readMeal } from "./meal-logging.mjs";
+import { localDate, pruneExpired, retentionStart } from "./retention.mjs";
 
 const protocolVersion = "2026-07-28";
 const timeZone = "Asia/Kolkata";
@@ -109,12 +110,12 @@ function parseDay(value) {
 
 function activityRange(args, now) {
   if (!args || typeof args !== "object" || Array.isArray(args)) return null;
-  const today = new Intl.DateTimeFormat("sv-SE", { timeZone }).format(now);
+  const today = localDate(now);
   const end = parseDay(args.end_date === undefined ? today : args.end_date);
   const start = args.start_date === undefined ? end - 6 * dayMs : parseDay(args.start_date);
   const days = (end - start) / dayMs + 1;
   if (!(days >= 1 && days <= 31 && end <= parseDay(today))) return null;
-  return { start, end, days, today };
+  return { start, end, days, today, retentionStart: retentionStart(now) };
 }
 
 function civilMidnight(timestamp) {
@@ -244,6 +245,9 @@ async function handleMeal(request, env, origin, caller, id) {
   }
   const draft = await readMeal(env.DB, caller, id);
   if (!draft) return privateJson({ code: "MEAL_NOT_FOUND" }, 404);
+  if (localDate(new Date(draft.meal.consumed_at)) < retentionStart()) {
+    return privateJson({ code: "MEAL_DRAFT_EXPIRED" }, 410);
+  }
   if (request.method === "GET") {
     const meal = draft.meal;
     const button = draft.state === "draft"
@@ -296,7 +300,7 @@ async function dailyActivity(id, args, env) {
     const days = await savedDailyActivity(env, dates);
     const extended_activity = await savedMetrics(env, extraActivityTypes, dates);
     return toolResult(id, { time_zone: timeZone, source: "Synced Google Health v4 wearable rollups",
-      days, extended_activity });
+      retained_from: dates.retentionStart, days, extended_activity });
   } catch {
     return toolError(id, "DATASTORE_UNAVAILABLE", "The Fitbit datastore could not be read.");
   }
@@ -306,14 +310,17 @@ async function savedDailyActivity(env, dates) {
     const { results } = await env.DB.prepare(`
       SELECT day, steps, distance_km, total_calories_kcal, synced_at
       FROM daily_activity WHERE owner_id = ? AND day BETWEEN ? AND ?
-    `).bind(env.MYFITCOACH_OWNER_USER_ID, isoDay(dates.start), isoDay(dates.end)).all();
+    `).bind(env.MYFITCOACH_OWNER_USER_ID,
+      isoDay(Math.max(dates.start, Date.parse(dates.retentionStart))), isoDay(dates.end)).all();
     const rows = new Map(results.map((row) => [row.day, row]));
     return Array.from({ length: dates.days }, (_, index) => {
       const date = isoDay(dates.start + index * dayMs);
       const row = rows.get(date);
       const measurements = Object.fromEntries(activityMetrics.map(({ key, unit, column }) => {
         const value = row?.[column] ?? null;
-        return [key, { value, unit, status: value !== null ? "recorded" : row ? "missing" : "not_synced" }];
+        const status = value !== null ? "recorded" : row ? "missing"
+          : date < dates.retentionStart ? "outside_retention" : "not_synced";
+        return [key, { value, unit, status }];
       }));
       return { date, in_progress: date === dates.today, synced_at: row?.synced_at ?? null, ...measurements };
     });
@@ -325,8 +332,10 @@ async function savedMetrics(env, types, dates) {
     FROM daily_health_metrics
     WHERE owner_id = ? AND day BETWEEN ? AND ? AND metric IN (${types.map(() => "?").join(",")})
     ORDER BY day DESC
-  `).bind(env.MYFITCOACH_OWNER_USER_ID, isoDay(dates.start), isoDay(dates.end), ...types).all();
-  const grouped = Object.fromEntries(types.map((type) => [type, { status: "not_synced", days: [] }]));
+  `).bind(env.MYFITCOACH_OWNER_USER_ID,
+    isoDay(Math.max(dates.start, Date.parse(dates.retentionStart))), isoDay(dates.end), ...types).all();
+  const defaultStatus = isoDay(dates.end) < dates.retentionStart ? "outside_retention" : "not_synced";
+  const grouped = Object.fromEntries(types.map((type) => [type, { status: defaultStatus, days: [] }]));
   for (const row of results) {
     const metric = grouped[row.metric];
     const records = compactMetric(row.metric, JSON.parse(row.payload));
@@ -345,7 +354,7 @@ async function readHealthTool(id, name, args, env) {
     const types = name === "get_data_availability" ? Object.keys(metricSpecs)
       : name === "get_health_summary" ? healthSummaryTypes : metricTools[name];
     const metrics = await savedMetrics(env, types, dates);
-    const base = { time_zone: timeZone, source: "Saved Google Health v4 measurements" };
+    const base = { time_zone: timeZone, source: "Saved Google Health v4 measurements", retained_from: dates.retentionStart };
     if (!overview) return toolResult(id, { ...base, metrics });
 
     const daily = await savedDailyActivity(env, dates);
@@ -444,7 +453,9 @@ async function syncDailyActivity(request, env, origin, caller) {
     });
     await env.DB.batch([statement.bind(env.MYFITCOACH_OWNER_USER_ID, now.toISOString(), JSON.stringify(rows))]);
     const metrics = await syncOtherMetrics(env, grant, dates, now.toISOString());
-    return privateJson({ status: "synced", through: dates.today, synced_at: now.toISOString(), days: dates.days, metrics });
+    const retention = await pruneExpired(env.DB, caller, now);
+    return privateJson({ status: "synced", through: dates.today, synced_at: now.toISOString(), days: dates.days,
+      metrics, retention });
   } catch (error) {
     if (error instanceof GoogleHealthError) {
       const details = { stage: error.stage, upstream_status: error.status || null };
@@ -463,6 +474,19 @@ async function syncDailyActivity(request, env, origin, caller) {
   }
 }
 
+async function maintainRetention(request, env, origin, caller) {
+  // Sites authenticates service requests before forwarding to this owner-private Site.
+  const isOwner = caller && caller === env?.MYFITCOACH_OWNER_USER_ID && request.headers.get("Origin") === origin;
+  const isPrivateService = !caller && !request.headers.has("Origin")
+    && request.headers.get("X-MyFitCoach-Maintenance") === "retention";
+  if (!liveConfigured(env) || (!isOwner && !isPrivateService)) return privateJson({ code: "FORBIDDEN" }, 403);
+  try {
+    return privateJson(await pruneExpired(env.DB, env.MYFITCOACH_OWNER_USER_ID));
+  } catch {
+    return privateJson({ code: "RETENTION_FAILED" }, 502);
+  }
+}
+
 export default {
   async fetch(request, env) {
     const { pathname, origin } = new URL(request.url);
@@ -471,6 +495,9 @@ export default {
     if (mealId) return handleMeal(request, env, origin, caller, mealId);
     if (pathname === "/admin/sync" && request.method === "POST") {
       return syncDailyActivity(request, env, origin, caller);
+    }
+    if (pathname === "/admin/retention" && request.method === "POST") {
+      return maintainRetention(request, env, origin, caller);
     }
     if (pathname === "/admin/identity" && request.method === "GET" && caller) {
       return privateJson({ site_user_id: caller });

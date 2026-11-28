@@ -1,3 +1,5 @@
+import { localDate, retentionStart } from "./retention.mjs";
+
 const mealTypes = ["BREAKFAST", "LUNCH", "DINNER", "SNACK", "ANYTIME"];
 const nutrientFields = { calories_kcal: 5_000, protein_g: 500, carbohydrate_g: 1_000, fat_g: 600 };
 
@@ -31,6 +33,7 @@ function normalize(input) {
   const offset = servingOffset === "Z" ? 0 : (servingOffset.startsWith("-") ? -1 : 1) *
     (Number(servingOffset.slice(1, 3)) * 3600 + Number(servingOffset.slice(4)) * 60);
   if (!food || food.length > 160 || !Number.isFinite(time) || time > Date.now() + 300_000) return null;
+  if (localDate(new Date(time)) < retentionStart()) return null;
   if (Object.entries(nutrientFields).some(([key, max]) =>
     typeof input[key] !== "number" || !Number.isFinite(input[key]) || input[key] < 0 || input[key] > max)) return null;
   return {

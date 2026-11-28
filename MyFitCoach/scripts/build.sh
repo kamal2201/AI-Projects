@@ -9,6 +9,7 @@ mkdir -p "$dist_root/server" "$dist_root/.openai"
 cp "$project_root/worker/index.js" "$dist_root/server/index.js"
 cp "$project_root/worker/fitness-metrics.mjs" "$dist_root/server/fitness-metrics.mjs"
 cp "$project_root/worker/meal-logging.mjs" "$dist_root/server/meal-logging.mjs"
+cp "$project_root/worker/retention.mjs" "$dist_root/server/retention.mjs"
 cp "$project_root/.openai/hosting.json" "$dist_root/.openai/hosting.json"
 cp -R "$project_root/drizzle" "$dist_root/.openai/drizzle"
 

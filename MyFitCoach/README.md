@@ -76,6 +76,10 @@ Paste the new token into the private Site's `GOOGLE_HEALTH_REFRESH_TOKEN` secret
 
 Ask ChatGPT to estimate the foods and portions from your photo or description and prepare a meal log. Review the estimate in the private confirmation page. Confirming there writes one meal to Google Health. The photo stays in ChatGPT. The Site receives the meal description, time, and reviewed estimates. Google creates these entries as custom foods. Review the portions and nutrition values before confirming, since Google does not support editing this entry type after creation.
 
+## Site retention
+
+The private Site datastore retains the most recent 90 calendar days in Asia/Kolkata, including today. Cleanup removes older activity rows, metric samples, and meal drafts by meal date. The read tools exclude expired rows even before cleanup runs. Google Health measurements and Notion records follow their own retention rules. The sync button also runs Site cleanup after a successful sync.
+
 ## Fitbit Air coverage
 
 The integration will account for all 23 Google Health v4 data types listed for Fitbit Air. Availability depends on account grants, the API's supported operations, and actual recorded values.
