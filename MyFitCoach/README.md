@@ -32,6 +32,18 @@ If Python on macOS reports a certificate verification error, retry with the oper
 SSL_CERT_FILE=/etc/ssl/cert.pem python3 scripts/check_google_health.py client_secret.json
 ```
 
+## Personal-mode OAuth for hosting
+
+1. Open the [Personal-mode onboarding page](https://console.cloud.google.com/auth/overview/personal) with the Google account linked to Fitbit. Create a new Personal-mode project and a **Web application** OAuth client. Select **Use this client for an AI-powered agent** if the option appears.
+2. Register `http://127.0.0.1:8765/` as the authorized redirect URI for the one-time local setup. Enable the Google Health API inside the new project. Download the client JSON to `client_secret_personal.json`, which Git ignores.
+3. Run the local check with this new client. This confirms the Personal-mode grant can refresh and read steps. The hosted plugin's credentials will be stored in the private Site's runtime secrets.
+
+```sh
+SSL_CERT_FILE=/etc/ssl/cert.pem python3 scripts/check_google_health.py client_secret_personal.json
+```
+
+The Personal-mode Web client passed the local check. Google issued and refreshed access, and the Fitbit Air steps endpoint returned a wearable rollup.
+
 ## Fitbit Air coverage
 
 The integration will account for all 23 Google Health v4 data types listed for Fitbit Air. Availability depends on account grants, the API's supported operations, and actual recorded values.

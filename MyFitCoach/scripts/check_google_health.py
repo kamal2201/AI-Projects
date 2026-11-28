@@ -1,4 +1,4 @@
-"""Verify a Fitbit step rollup locally with a Google Desktop OAuth client."""
+"""Verify a Fitbit step rollup locally with a Google OAuth client."""
 
 import argparse
 import base64
@@ -21,9 +21,25 @@ from zoneinfo import ZoneInfo
 SCOPE = "https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 STEPS_URL = "https://health.googleapis.com/v4/users/me/dataTypes/steps/dataPoints:dailyRollUp"
+WEB_CALLBACK_PORT = 8765
+WEB_CALLBACK_URI = f"http://127.0.0.1:{WEB_CALLBACK_PORT}/"
 
 
-def authorize(client_id):
+def load_client(path):
+    config = json.loads(path.read_text())
+    if "web" in config:
+        client = config["web"]
+        if WEB_CALLBACK_URI not in client.get("redirect_uris", []):
+            raise ValueError(f"The Web application must authorize {WEB_CALLBACK_URI}")
+        callback_port = WEB_CALLBACK_PORT
+    else:
+        client = config["installed"]
+        callback_port = 0
+
+    return {"client_id": client["client_id"], "client_secret": client["client_secret"]}, callback_port
+
+
+def authorize(client_id, callback_port):
     state = secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
@@ -49,7 +65,7 @@ def authorize(client_id):
             self.end_headers()
             self.wfile.write(b"Return to the terminal to see the Google Health check.")
 
-    with HTTPServer(("127.0.0.1", 0), Callback) as server:
+    with HTTPServer(("127.0.0.1", callback_port), Callback) as server:
         redirect_uri = f"http://127.0.0.1:{server.server_port}/"
         query = urlencode({
             "client_id": client_id,
@@ -112,18 +128,17 @@ def steps_request(access_token, day):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("credentials", type=Path, help="Downloaded Desktop OAuth client JSON")
+    parser.add_argument("credentials", type=Path, help="Downloaded Google OAuth client JSON")
     parser.add_argument("--show-steps", action="store_true", help="Print the count locally")
     args = parser.parse_args()
 
     try:
-        installed = json.loads(args.credentials.read_text())["installed"]
-        client = {"client_id": installed["client_id"], "client_secret": installed["client_secret"]}
-    except (OSError, KeyError, TypeError, ValueError):
-        parser.exit(1, "Provide a readable Google Desktop OAuth client JSON file.\n")
+        client, callback_port = load_client(args.credentials)
+    except (OSError, KeyError, AttributeError, TypeError, ValueError):
+        parser.exit(1, f"Provide a Google Desktop OAuth client JSON or a Web client with {WEB_CALLBACK_URI} registered.\n")
 
     try:
-        grant = authorize(client["client_id"])
+        grant = authorize(client["client_id"], callback_port)
         tokens = token_request({**client, **grant, "grant_type": "authorization_code"})
         if not tokens.get("refresh_token"):
             parser.exit(1, "Google did not issue an offline refresh token.\n")
