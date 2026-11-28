@@ -7,6 +7,7 @@ import hmac
 import json
 import secrets
 import ssl
+import subprocess
 import time
 import webbrowser
 from datetime import datetime, timedelta
@@ -126,10 +127,17 @@ def steps_request(access_token, day):
     return int(count) if count is not None else None
 
 
+def copy_secret(value):
+    subprocess.run(["/usr/bin/pbcopy"], input=value, text=True, check=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("credentials", type=Path, help="Downloaded Google OAuth client JSON")
-    parser.add_argument("--show-steps", action="store_true", help="Print the count locally")
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument("--show-steps", action="store_true", help="Print the count locally")
+    options.add_argument("--copy-hosted-secret", choices=("client_id", "client_secret", "refresh_token"),
+                         help="Copy one hosted credential to the macOS clipboard without printing it")
     args = parser.parse_args()
 
     try:
@@ -138,6 +146,19 @@ def main():
         parser.exit(1, f"Provide a Google Desktop OAuth client JSON or a Web client with {WEB_CALLBACK_URI} registered.\n")
 
     try:
+        if args.copy_hosted_secret:
+            if callback_port != WEB_CALLBACK_PORT:
+                parser.exit(1, "Use the Personal-mode Web client to configure hosted access.\n")
+            if args.copy_hosted_secret != "refresh_token":
+                copy_secret(client[args.copy_hosted_secret])
+                print("Copied to the clipboard. Paste it directly into private Site secrets.")
+                return
+            print(
+                "Hosted sync will read steps, distance, and total calories from Google Health. "
+                "The private Site stores reconciled daily summaries and serves them to your ChatGPT account. "
+                "Continue in Google only if you approve this use.",
+                flush=True,
+            )
         grant = authorize(client["client_id"], callback_port)
         tokens = token_request({**client, **grant, "grant_type": "authorization_code"})
         if not tokens.get("refresh_token"):
@@ -145,6 +166,10 @@ def main():
         renewed = token_request({
             **client, "grant_type": "refresh_token", "refresh_token": tokens["refresh_token"],
         })
+        if args.copy_hosted_secret == "refresh_token":
+            copy_secret(renewed.get("refresh_token") or tokens["refresh_token"])
+            print("Copied to the clipboard. Paste it directly into private Site secrets.")
+            return
         day = datetime.now(ZoneInfo("Asia/Kolkata")).date()
         count = steps_request(renewed["access_token"], day)
     except HTTPError as error:
@@ -153,6 +178,8 @@ def main():
         if isinstance(error.reason, ssl.SSLCertVerificationError):
             parser.exit(1, "Python could not verify Google's HTTPS certificate. See the README.\n")
         parser.exit(1, "The local OAuth or steps check could not reach Google.\n")
+    except subprocess.CalledProcessError:
+        parser.exit(1, "Could not copy the credential to the clipboard.\n")
     except (OSError, KeyError, ValueError) as error:
         message = str(error) if str(error) == "Google authorization was declined or timed out." else (
             "The local OAuth or steps check could not complete."

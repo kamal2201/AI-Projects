@@ -52,6 +52,14 @@ Keep the Site audience owner-private. After deployment, open `/admin/identity` o
 
 Configure `GOOGLE_HEALTH_CLIENT_ID`, `GOOGLE_HEALTH_CLIENT_SECRET`, and `GOOGLE_HEALTH_REFRESH_TOKEN` in private runtime secrets to enable sync. Visit the Site homepage as the owner and select **Sync Fitbit activity**. The sync fetches and reconciles 31 days of Google daily summaries and updates existing rows atomically. The ChatGPT tool reads the database without calling Google. If a sync fails, the prior successful data remains available. Automatic sync is pending a check of Sites' unattended access.
 
+On a Mac, copy each credential separately with the commands below. Paste each value directly into its matching field in the private Site's secret settings before running the next command. Approve the Google consent screen during the refresh-token step. Clear the clipboard after saving the last secret.
+
+| Site secret | Command run from `MyFitCoach/` |
+| --- | --- |
+| `GOOGLE_HEALTH_CLIENT_ID` | `python3 scripts/check_google_health.py client_secret_personal.json --copy-hosted-secret client_id` |
+| `GOOGLE_HEALTH_CLIENT_SECRET` | `python3 scripts/check_google_health.py client_secret_personal.json --copy-hosted-secret client_secret` |
+| `GOOGLE_HEALTH_REFRESH_TOKEN` | `SSL_CERT_FILE=/etc/ssl/cert.pem python3 scripts/check_google_health.py client_secret_personal.json --copy-hosted-secret refresh_token` |
+
 The deployed Worker runs on ChatGPT Sites, so a Mac is needed only for the local setup test. Regular ChatGPT web is verified with the synthetic tool. Mobile app availability still needs an account test.
 
 ## Fitbit Air coverage
